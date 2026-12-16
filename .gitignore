@@ -51,3 +51,12 @@ extensions/flet_qr_scanner/src/*.egg-info/
 # Environment variables
 .env
 .env.local
+
+# Mobile distribution and signing files
+*.ipa
+*.apk
+*.xcarchive/
+*.p12
+*.mobileprovision
+*.jks
+*.keystore

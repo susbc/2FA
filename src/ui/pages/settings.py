@@ -6,17 +6,17 @@ colourful icon badges, and pill-shaped action buttons.
 
 from __future__ import annotations
 
-from typing import Callable, Optional
+from collections.abc import Callable
 
 import flet as ft
 
 from src.config import Config
-from src.core.vault import Vault
+from src.core.vault import Vault, VaultError, validate_master_password
+from src.ui.components.author_card import AuthorCard
 from src.ui.flet_compat import (
     border_all,
     button,
     padding_all,
-    set_clipboard,
     show_snack_bar,
 )
 from src.ui.theme import BRAND_GRADIENT
@@ -29,15 +29,24 @@ class SettingsPage(ft.Column):
         self,
         vault: Vault,
         page: ft.Page,
-        on_backup: Optional[Callable] = None,
-        on_restore: Optional[Callable] = None,
+        on_backup: Callable | None = None,
+        on_restore: Callable | None = None,
+        on_security_saved: Callable | None = None,
+        on_activity: Callable[[], bool] | None = None,
     ):
         super().__init__()
         self.vault = vault
         self.app_page = page
         self._on_backup = on_backup
         self._on_restore = on_restore
+        self._on_security_saved = on_security_saved
+        self._on_activity = on_activity
+        self._active = True
+        self._session_id = vault.session_id
+        self._password_dialog: ft.AlertDialog | None = None
+        self._password_fields: tuple[ft.TextField, ...] = ()
 
+        self._author_card = AuthorCard(page, self._can_edit)
         self._auto_lock_dropdown = ft.Dropdown(
             label="Auto-lock after",
             value=str(Config.AUTO_LOCK_SECONDS),
@@ -70,15 +79,6 @@ class SettingsPage(ft.Column):
             border_radius=12,
             hint_text="Your GitHub OAuth App client ID",
         )
-        self._github_client_secret = ft.TextField(
-            label="GitHub Client Secret",
-            value=Config.GITHUB_CLIENT_SECRET,
-            border_radius=12,
-            password=True,
-            can_reveal_password=True,
-            hint_text="Your GitHub OAuth App client secret",
-        )
-
         self.expand = True
         self.controls = [
             # Gradient header
@@ -133,6 +133,11 @@ class SettingsPage(ft.Column):
                         controls=[
                             self._auto_lock_dropdown,
                             self._clipboard_clear_dropdown,
+                            button(
+                                "Save Security Settings",
+                                icon=ft.Icons.SAVE,
+                                on_click=self._save_security_settings,
+                            ),
                         ],
                     ),
                     self._card_section(
@@ -156,7 +161,6 @@ class SettingsPage(ft.Column):
                         title="GitHub",
                         controls=[
                             self._github_client_id,
-                            self._github_client_secret,
                             button(
                                 "Save GitHub Settings",
                                 icon=ft.Icons.SAVE,
@@ -178,7 +182,7 @@ class SettingsPage(ft.Column):
                                         "Export Backup",
                                         icon=ft.Icons.BACKUP,
                                         on_click=lambda _: self._on_backup()
-                                        if self._on_backup
+                                        if self._on_backup and self._can_edit()
                                         else None,
                                         expand=True,
                                         style=ft.ButtonStyle(
@@ -191,7 +195,7 @@ class SettingsPage(ft.Column):
                                         "Import Backup",
                                         icon=ft.Icons.RESTORE,
                                         on_click=lambda _: self._on_restore()
-                                        if self._on_restore
+                                        if self._on_restore and self._can_edit()
                                         else None,
                                         expand=True,
                                         style=ft.ButtonStyle(
@@ -213,6 +217,7 @@ class SettingsPage(ft.Column):
                             ),
                         ],
                     ),
+                    self._author_card,
                     self._card_section(
                         icon=ft.Icons.INFO,
                         icon_color="#10B981",
@@ -291,7 +296,27 @@ class SettingsPage(ft.Column):
             margin=ft.Margin(12, 0, 12, 0),
         )
 
+    def will_unmount(self) -> None:
+        self._active = False
+        self._clear_password_fields()
+
+    def _clear_password_fields(self) -> None:
+        for field in self._password_fields:
+            field.value = ""
+        self._password_fields = ()
+        self._password_dialog = None
+
+    def _can_edit(self) -> bool:
+        return (
+            self._active
+            and self.vault.is_unlocked
+            and self._session_id == self.vault.session_id
+            and (self._on_activity is None or self._on_activity())
+        )
+
     def _change_password(self, e) -> None:
+        if self._password_dialog is not None or not self._can_edit():
+            return
         old_pw_field = ft.TextField(
             label="Current Password",
             password=True,
@@ -311,22 +336,48 @@ class SettingsPage(ft.Column):
             border_radius=12,
         )
 
+        self._password_fields = (old_pw_field, new_pw_field, confirm_pw_field)
+
+        def _dismissed(e):
+            if self._password_dialog is dialog:
+                self._clear_password_fields()
+
+        def _current() -> bool:
+            return self._password_dialog is dialog and dialog.open and self._can_edit()
+
+        def _close():
+            self._clear_password_fields()
+            # A newer snack bar may have appeared above the password form.
+            dialog.open = False
+            dialog.update()
+
+        def _cancel(e):
+            if _current():
+                _close()
+
         def _do_change(e):
-            if new_pw_field.value != confirm_pw_field.value:
-                error_text.value = "Passwords do not match"
-                error_text.visible = True
-                self.app_page.update()
+            if not _current():
                 return
             try:
+                if not old_pw_field.value:
+                    raise VaultError("Enter your current password")
+                validate_master_password(new_pw_field.value)
+                if new_pw_field.value != confirm_pw_field.value:
+                    raise VaultError("Passwords do not match")
                 self.vault.change_password(old_pw_field.value, new_pw_field.value)
-                dialog.open = False
+                self._session_id = self.vault.session_id
+            except VaultError as ex:
+                error_text.value = str(ex)
+            except Exception:
+                error_text.value = "Could not change your password. Please try again."
+            else:
+                _close()
                 show_snack_bar(
                     self.app_page,
                     ft.SnackBar(content=ft.Text("Password changed successfully")),
                 )
-            except Exception as ex:
-                error_text.value = f"Error: {ex}"
-                error_text.visible = True
+                return
+            error_text.visible = True
             self.app_page.update()
 
         error_text = ft.Text("", color=ft.Colors.RED, visible=False)
@@ -339,56 +390,52 @@ class SettingsPage(ft.Column):
                 tight=True,
             ),
             shape=ft.RoundedRectangleBorder(radius=16),
+            on_dismiss=_dismissed,
             actions=[
-                ft.TextButton(
-                    "Cancel",
-                    on_click=lambda _: setattr(dialog, "open", False)
-                    or self.app_page.update(),
-                ),
+                ft.TextButton("Cancel", on_click=_cancel),
                 ft.TextButton("Change", on_click=_do_change),
             ],
         )
-        self.app_page.overlay.append(dialog)
-        dialog.open = True
-        self.app_page.update()
+        self._password_dialog = dialog
+        self.app_page.show_dialog(dialog)
 
-    def _save_github_settings(self, e) -> None:
-        Config.save_settings(
-            github_client_id=self._github_client_id.value or "",
-            github_client_secret=self._github_client_secret.value or "",
-            auto_lock_seconds=int(
-                self._auto_lock_dropdown.value or Config.AUTO_LOCK_SECONDS
-            ),
-            clipboard_clear_seconds=int(
-                self._clipboard_clear_dropdown.value
-                or Config.CLIPBOARD_CLEAR_SECONDS
-            ),
-        )
+    def _save_settings(self, **changes) -> bool:
+        if not self._can_edit():
+            return False
+        try:
+            Config.save_settings(**changes)
+        except OSError:
+            show_snack_bar(
+                self.app_page, ft.SnackBar(content=ft.Text("Could not save settings"))
+            )
+            return False
+        return True
+
+    def _save_security_settings(self, e) -> None:
+        if not self._save_settings(
+            auto_lock_seconds=int(self._auto_lock_dropdown.value),
+            clipboard_clear_seconds=int(self._clipboard_clear_dropdown.value),
+        ):
+            return
+        if self._on_security_saved:
+            self._on_security_saved()
         show_snack_bar(
             self.app_page,
-            ft.SnackBar(content=ft.Text("Settings saved")),
+            ft.SnackBar(content=ft.Text("Security settings saved")),
+        )
+
+    def _save_github_settings(self, e) -> None:
+        if not self._save_settings(github_client_id=(self._github_client_id.value or "").strip()):
+            return
+        show_snack_bar(
+            self.app_page,
+            ft.SnackBar(content=ft.Text("GitHub settings saved")),
         )
 
     def _export_uris(self, e) -> None:
-        try:
-            from src.utils.export_import import export_uri_list
+        from src.ui.pages.backup import confirm_plaintext_export
 
-            accounts = self.vault.get_all_accounts()
-            uri_text = export_uri_list(accounts)
-            set_clipboard(self.app_page, uri_text)
-            show_snack_bar(
-                self.app_page,
-                ft.SnackBar(
-                    content=ft.Text(
-                        f"Exported {len(accounts)} accounts to clipboard"
-                    )
-                ),
-            )
-        except Exception as ex:
-            show_snack_bar(
-                self.app_page,
-                ft.SnackBar(
-                    content=ft.Text(f"Export failed: {ex}"),
-                    bgcolor=ft.Colors.RED,
-                ),
+        if self._can_edit():
+            confirm_plaintext_export(
+                self.app_page, self.vault, "URI", can_continue=self._can_edit
             )

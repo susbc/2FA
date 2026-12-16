@@ -2,7 +2,7 @@
 
 import pytest
 
-from src.core.otp import OTPAccount, OTPType, Algorithm
+from src.core.otp import Algorithm, OTPAccount, OTPType
 from src.core.uri_parser import parse_otpauth_uri, to_provisioning_uri
 
 
@@ -48,6 +48,27 @@ class TestParseURI:
         uri = "otpauth://totp/user@example.com?secret=JBSWY3DPEHPK3PXP"
         account = parse_otpauth_uri(uri)
         assert account.name == "user@example.com"
+
+    @pytest.mark.parametrize(
+        ("label", "query", "issuer", "name"),
+        [
+            ("Service:alice", "", "Service", "alice"),
+            ("Service%3Aalice", "", "Service", "alice"),
+            ("Service%3aalice", "&issuer=Service", "Service", "alice"),
+            ("Example%3Aco:alice", "", "Example:co", "alice"),
+            ("Example%3Aco%3Aalice", "&issuer=Example%3Aco", "Example:co", "alice"),
+            ("test%3Auser", "&issuer=", "", "test:user"),
+            ("/old/path", "&issuer=", "", "/old/path"),
+            ("tenant%253Auser", "&issuer=", "", "tenant%3Auser"),
+        ],
+    )
+    def test_label_separator_compatibility(self, label, query, issuer, name):
+        account = parse_otpauth_uri(f"otpauth://totp/{label}?secret=JBSWY3DPEHPK3PXP{query}")
+        assert (account.issuer, account.name) == (issuer, name)
+
+    def test_missing_label_rejected(self):
+        with pytest.raises(ValueError, match="label"):
+            parse_otpauth_uri("otpauth://totp/?secret=JBSWY3DPEHPK3PXP")
 
     def test_parse_github_detected(self):
         uri = "otpauth://totp/GitHub:user@example.com?secret=JBSWY3DPEHPK3PXP&issuer=GitHub"
@@ -116,3 +137,38 @@ class TestGenerateURI:
         uri = to_provisioning_uri(account)
         assert "otpauth://hotp/" in uri
         assert "counter=5" in uri
+
+    @pytest.mark.parametrize("include_issuer", [True, False])
+    @pytest.mark.parametrize(
+        ("issuer", "name"),
+        [
+            ("Example:co", "test"),
+            ("", "test:user"),
+            ("", "/foo"),
+            ("Service", ""),
+            ("", ""),
+            ("企业/服务:部", "/用户名:alice + ?#&%"),
+        ],
+    )
+    def test_label_roundtrip(self, issuer, name, include_issuer):
+        original = OTPAccount("test", issuer, name, "JBSWY3DPEHPK3PXP")
+        uri = to_provisioning_uri(original, include_issuer_in_label=include_issuer)
+        assert "/" not in uri.removeprefix("otpauth://totp/").split("?", 1)[0]
+        restored = parse_otpauth_uri(uri)
+        assert (restored.issuer, restored.name) == (issuer, name)
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "secret=X",
+        "secret=MZXW6",
+        "secret=AA0!",
+        "secret=JBSWY3DPEHPK3PXP&period=0",
+        "secret=JBSWY3DPEHPK3PXP&digits=12",
+        "secret=JBSWY3DPEHPK3PXP&counter=-2",
+    ],
+)
+def test_invalid_parameters_rejected_at_parse_time(query):
+    with pytest.raises(ValueError):
+        parse_otpauth_uri(f"otpauth://totp/Example:test?{query}")

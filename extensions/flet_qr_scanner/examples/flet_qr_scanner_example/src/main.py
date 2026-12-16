@@ -1,5 +1,4 @@
 import flet as ft
-
 from flet_qr_scanner import FletQrScanner
 
 

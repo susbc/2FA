@@ -6,27 +6,90 @@ pill-shaped action buttons.
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Callable
+
 import flet as ft
 
-from src.core.vault import Vault
+from src.config import Config
+from src.core.otp import OTPAccount
+from src.core.vault import Vault, VaultError
+from src.ui.files import pick_bytes, save_bytes
 from src.ui.flet_compat import (
     border_all,
     button,
     padding_all,
-    set_clipboard,
     show_snack_bar,
 )
 from src.ui.theme import BRAND_GRADIENT
-from src.utils.export_import import export_json, export_uri_list, import_json
+from src.utils.clipboard import copy_to_clipboard
+from src.utils.export_import import export_json, export_uri_list, import_json, import_uri_list
+
+
+def _dismiss(page: ft.Page, dialog: ft.AlertDialog) -> None:
+    # Keep the dialog mounted until Flutter has dismissed the native route.
+    if dialog.open:
+        dialog.open = False
+        page.update()
+
+
+def _notify(page: ft.Page, text: str) -> None:
+    show_snack_bar(page, ft.SnackBar(content=ft.Text(text)))
+
+
+def confirm_plaintext_export(
+    page: ft.Page, vault: Vault, format_name: str, *, can_continue: Callable[[], bool] | None = None
+) -> None:
+    """Only decrypt after explicit confirmation, in the same unlock session."""
+    if not vault.is_unlocked:
+        return
+    session_id = vault.session_id
+    delay = min(Config.CLIPBOARD_CLEAR_SECONDS or 30, 30)
+
+    def close(e=None):
+        _dismiss(page, dialog)
+
+    async def copy(e):
+        if not dialog.open or not vault.is_unlocked or vault.session_id != session_id:
+            return
+        if can_continue is not None and not can_continue():
+            return
+        close()
+        try:
+            accounts = vault.get_all_accounts()
+            encode = export_json if format_name == "JSON" else export_uri_list
+            if not accounts:
+                _notify(page, "No accounts to export")
+                return
+            await copy_to_clipboard(page, encode(accounts), clear_after=delay)
+        except Exception:
+            _notify(page, "Could not export all accounts. Check your vault.")
+
+    dialog = ft.AlertDialog(
+        title=ft.Text(f"Copy unencrypted {format_name}?"),
+        content=ft.Text(
+            "This copies all OTP secrets. Other apps may read them. "
+            "Use an encrypted backup whenever possible. "
+            f"We'll try to clear the clipboard after {delay} seconds."
+        ),
+        actions=[ft.TextButton("Cancel", on_click=close), ft.TextButton("Copy secrets", on_click=copy)],
+    )
+    page.show_dialog(dialog)
 
 
 class BackupPage(ft.Column):
     """Backup and restore page."""
 
-    def __init__(self, vault: Vault, page: ft.Page):
+    def __init__(self, vault: Vault, page: ft.Page, can_continue: Callable[[], bool] | None = None):
         super().__init__()
         self.vault = vault
         self.app_page = page
+        self._can_continue = can_continue
+        self._session_id = vault.session_id
+        self._active = True
+        self._dialog: ft.AlertDialog | None = None
+        self._pending: list[OTPAccount] = []
+        self._busy = False
 
         self.expand = True
         self.controls = [
@@ -83,25 +146,22 @@ class BackupPage(ft.Column):
                                 "Export Encrypted Backup",
                                 icon=ft.Icons.ENHANCED_ENCRYPTION,
                                 on_click=self._export_encrypted,
-                                expand=True,
                                 style=ft.ButtonStyle(
                                     shape=ft.RoundedRectangleBorder(radius=12),
                                 ),
                             ),
                             button(
-                                "Export as JSON",
+                                "Copy unencrypted JSON",
                                 icon=ft.Icons.CODE,
                                 on_click=self._export_json,
-                                expand=True,
                                 style=ft.ButtonStyle(
                                     shape=ft.RoundedRectangleBorder(radius=12),
                                 ),
                             ),
                             button(
-                                "Copy URI List to Clipboard",
+                                "Copy unencrypted URI list",
                                 icon=ft.Icons.LINK,
                                 on_click=self._export_uris,
-                                expand=True,
                                 style=ft.ButtonStyle(
                                     shape=ft.RoundedRectangleBorder(radius=12),
                                 ),
@@ -117,7 +177,6 @@ class BackupPage(ft.Column):
                                 "Import Encrypted Backup",
                                 icon=ft.Icons.LOCK_OPEN,
                                 on_click=self._import_encrypted,
-                                expand=True,
                                 style=ft.ButtonStyle(
                                     shape=ft.RoundedRectangleBorder(radius=12),
                                 ),
@@ -126,7 +185,6 @@ class BackupPage(ft.Column):
                                 "Import from JSON File",
                                 icon=ft.Icons.UPLOAD_FILE,
                                 on_click=self._import_json_file,
-                                expand=True,
                                 style=ft.ButtonStyle(
                                     shape=ft.RoundedRectangleBorder(radius=12),
                                 ),
@@ -135,7 +193,6 @@ class BackupPage(ft.Column):
                                 "Import from URI List",
                                 icon=ft.Icons.CONTENT_PASTE_GO,
                                 on_click=self._import_uris,
-                                expand=True,
                                 style=ft.ButtonStyle(
                                     shape=ft.RoundedRectangleBorder(radius=12),
                                 ),
@@ -175,7 +232,7 @@ class BackupPage(ft.Column):
                         vertical_alignment=ft.CrossAxisAlignment.CENTER,
                     ),
                     ft.Container(height=8),
-                    ft.Column(controls=controls, spacing=12),
+                    ft.Column(controls=controls, spacing=12, horizontal_alignment=ft.CrossAxisAlignment.STRETCH),
                 ],
                 spacing=0,
             ),
@@ -194,289 +251,161 @@ class BackupPage(ft.Column):
             margin=ft.Margin(12, 0, 12, 0),
         )
 
-    def _export_encrypted(self, e) -> None:
-        pw_field = ft.TextField(
-            label="Backup Password",
-            password=True,
-            can_reveal_password=True,
-            border_radius=12,
+    def _current(self) -> bool:
+        return (
+            self._active and self.vault.is_unlocked and self._session_id == self.vault.session_id
+            and (self._can_continue is None or self._can_continue())
         )
 
-        def _do_export(e):
-            if not pw_field.value:
+    def will_unmount(self):
+        self._active = False
+        self._close()
+
+    def _close(self, e=None):
+        self._pending.clear()
+        dialog, self._dialog = self._dialog, None
+        if dialog:
+            if isinstance(dialog.content, ft.TextField):
+                dialog.content.value = ""
+            _dismiss(self.app_page, dialog)
+
+    def _prompt(self, title: str, content: ft.Control, action: str, callback) -> None:
+        def dismiss(e):
+            if self._dialog is dialog:
+                self._close()
+
+        dialog = ft.AlertDialog(
+            title=ft.Text(title),
+            content=content,
+            actions=[
+                ft.TextButton("Cancel", on_click=dismiss),
+                ft.TextButton(action, on_click=callback),
+            ],
+            on_dismiss=dismiss,
+        )
+        self._dialog = dialog
+        self.app_page.show_dialog(dialog)
+
+    def _export_json(self, e):
+        if self._current():
+            confirm_plaintext_export(self.app_page, self.vault, "JSON", can_continue=self._current)
+
+    def _export_uris(self, e):
+        if self._current():
+            confirm_plaintext_export(self.app_page, self.vault, "URI", can_continue=self._current)
+
+    def _export_encrypted(self, e):
+        self._password_prompt(export=True)
+
+    def _import_encrypted(self, e):
+        self._password_prompt(export=False)
+
+    def _password_prompt(self, *, export: bool):
+        if not self._current() or self._busy:
+            return
+        field = ft.TextField(label="Backup Password", password=True, can_reveal_password=True)
+
+        async def submit(e):
+            if not self._current() or self._busy or not self._dialog or self._dialog.content is not field:
+                return
+            if not field.value:
+                field.error = "Enter the backup password"
+                self.app_page.update()
+                return
+            password = field.value
+            self._close()
+            self._busy = True
+            try:
+                if export:
+                    await self._save_backup(password)
+                else:
+                    data = await pick_bytes("Select Backup File", "bin")
+                    if data is not None and self._current():
+                        accounts = await asyncio.to_thread(self.vault.decode_backup, data, password)
+                        self._preview(accounts)
+            except VaultError as exc:
+                if self._current():
+                    _notify(self.app_page, str(exc))
+            except Exception:
+                if self._current():
+                    _notify(self.app_page, "Could not save backup" if export else "Could not read backup")
+            finally:
+                self._busy = False
+
+        action = "Export" if export else "Import"
+        self._prompt(f"{action} Encrypted Backup", field, action, submit)
+
+    async def _save_backup(self, password: str):
+        data = await asyncio.to_thread(self.vault.export_encrypted_backup, password)
+        if not self._current():
+            return
+        page = self.app_page
+        if await save_bytes(page, "Save Backup", "two_fa_backup.bin", data, self._current):
+            _notify(page, "Backup download requested" if page.web else "Backup exported successfully")
+
+    async def _import_json_file(self, e):
+        if not self._current() or self._busy:
+            return
+        self._busy = True
+        try:
+            data = await pick_bytes("Select JSON File", "json")
+            if data is not None and self._current():
+                self._preview(import_json(data.decode("utf-8-sig")))
+        except Exception:
+            if self._current():
+                _notify(self.app_page, "Could not read JSON. Check the file and account details.")
+        finally:
+            self._busy = False
+
+    def _import_uris(self, e):
+        if not self._current() or self._busy:
+            return
+        field = ft.TextField(
+            label="Paste one otpauth:// URI per line", multiline=True, min_lines=4, max_lines=8,
+        )
+
+        def submit(e):
+            if not self._current() or not self._dialog or self._dialog.content is not field:
+                return
+            if not field.value.strip():
+                field.error = "Enter at least one URI"
+                self.app_page.update()
                 return
             try:
-                data = self.vault.export_encrypted_backup(pw_field.value)
-
-                def _on_save(result: ft.FilePickerResultEvent):
-                    if result.path:
-                        with open(result.path, "wb") as f:
-                            f.write(data)
-                        show_snack_bar(
-                            self.app_page,
-                            ft.SnackBar(
-                                content=ft.Text("Backup exported successfully")
-                            ),
-                        )
-                    dialog.open = False
-                    self.app_page.update()
-
-                file_picker = ft.FilePicker(on_result=_on_save)
-                self.app_page.overlay.append(file_picker)
+                accounts = import_uri_list(field.value, strict=True)
+            except ValueError as exc:
+                field.error = str(exc)
                 self.app_page.update()
-                file_picker.save_file(
-                    dialog_title="Save Backup",
-                    file_name="two_fa_backup.bin",
-                    file_type=ft.FilePickerFileType.CUSTOM,
-                    allowed_extensions=["bin"],
-                )
-            except Exception as ex:
-                show_snack_bar(
-                    self.app_page,
-                    ft.SnackBar(
-                        content=ft.Text(f"Export failed: {ex}"),
-                        bgcolor=ft.Colors.RED,
-                    ),
-                )
-
-        dialog = ft.AlertDialog(
-            title=ft.Text(
-                "Export Encrypted Backup", weight=ft.FontWeight.W_700
-            ),
-            content=ft.Column(
-                controls=[
-                    ft.Text("Set a password to encrypt your backup:"),
-                    pw_field,
-                ],
-                spacing=12,
-                tight=True,
-            ),
-            shape=ft.RoundedRectangleBorder(radius=16),
-            actions=[
-                ft.TextButton(
-                    "Cancel",
-                    on_click=lambda _: setattr(dialog, "open", False)
-                    or self.app_page.update(),
-                ),
-                ft.TextButton("Export", on_click=_do_export),
-            ],
-        )
-        self.app_page.overlay.append(dialog)
-        dialog.open = True
-        self.app_page.update()
-
-    def _export_json(self, e) -> None:
-        try:
-            accounts = self.vault.get_all_accounts()
-            json_str = export_json(accounts)
-            set_clipboard(self.app_page, json_str)
-            show_snack_bar(
-                self.app_page,
-                ft.SnackBar(
-                    content=ft.Text(
-                        f"Exported {len(accounts)} accounts to clipboard as JSON"
-                    )
-                ),
-            )
-        except Exception as ex:
-            show_snack_bar(
-                self.app_page,
-                ft.SnackBar(
-                    content=ft.Text(f"Export failed: {ex}"),
-                    bgcolor=ft.Colors.RED,
-                ),
-            )
-
-    def _export_uris(self, e) -> None:
-        try:
-            accounts = self.vault.get_all_accounts()
-            uri_text = export_uri_list(accounts)
-            set_clipboard(self.app_page, uri_text)
-            show_snack_bar(
-                self.app_page,
-                ft.SnackBar(
-                    content=ft.Text(
-                        f"Exported {len(accounts)} URIs to clipboard"
-                    )
-                ),
-            )
-        except Exception as ex:
-            show_snack_bar(
-                self.app_page,
-                ft.SnackBar(
-                    content=ft.Text(f"Export failed: {ex}"),
-                    bgcolor=ft.Colors.RED,
-                ),
-            )
-
-    def _import_encrypted(self, e) -> None:
-        pw_field = ft.TextField(
-            label="Backup Password",
-            password=True,
-            can_reveal_password=True,
-            border_radius=12,
-        )
-
-        def _do_import(e):
-            if not pw_field.value:
                 return
+            self._close()
+            self._preview(accounts)
 
-            def _on_pick(result: ft.FilePickerResultEvent):
-                if result.files:
-                    try:
-                        with open(result.files[0].path, "rb") as f:
-                            data = f.read()
-                        count = self.vault.import_encrypted_backup(
-                            data, pw_field.value
-                        )
-                        show_snack_bar(
-                            self.app_page,
-                            ft.SnackBar(
-                                content=ft.Text(
-                                    f"Imported {count} accounts successfully"
-                                ),
-                                bgcolor=ft.Colors.GREEN,
-                            ),
-                        )
-                    except Exception as ex:
-                        show_snack_bar(
-                            self.app_page,
-                            ft.SnackBar(
-                                content=ft.Text(f"Import failed: {ex}"),
-                                bgcolor=ft.Colors.RED,
-                            ),
-                        )
-                dialog.open = False
-                self.app_page.update()
+        self._prompt("Import from URI List", field, "Preview", submit)
 
-            file_picker = ft.FilePicker(on_result=_on_pick)
-            self.app_page.overlay.append(file_picker)
-            self.app_page.update()
-            file_picker.pick_files(
-                dialog_title="Select Backup File",
-                file_type=ft.FilePickerFileType.CUSTOM,
-                allowed_extensions=["bin"],
-            )
+    def _preview(self, accounts: list[OTPAccount]):
+        if not self._current():
+            return
+        try:
+            new, duplicates = self.vault.preview_import(accounts)
+        except Exception:
+            _notify(self.app_page, "Could not check the accounts for duplicates")
+            return
+        message = f"{new} new accounts. {duplicates} duplicates will be skipped."
+        if not new:
+            _notify(self.app_page, message)
+            return
+        self._pending = accounts
 
-        dialog = ft.AlertDialog(
-            title=ft.Text(
-                "Import Encrypted Backup", weight=ft.FontWeight.W_700
-            ),
-            content=ft.Column(
-                controls=[
-                    ft.Text("Enter the backup password:"),
-                    pw_field,
-                ],
-                spacing=12,
-                tight=True,
-            ),
-            shape=ft.RoundedRectangleBorder(radius=16),
-            actions=[
-                ft.TextButton(
-                    "Cancel",
-                    on_click=lambda _: setattr(dialog, "open", False)
-                    or self.app_page.update(),
-                ),
-                ft.TextButton("Import", on_click=_do_import),
-            ],
-        )
-        self.app_page.overlay.append(dialog)
-        dialog.open = True
-        self.app_page.update()
-
-    def _import_json_file(self, e) -> None:
-        def _on_pick(result: ft.FilePickerResultEvent):
-            if result.files:
-                try:
-                    with open(result.files[0].path, "r") as f:
-                        json_str = f.read()
-                    accounts = import_json(json_str)
-                    for acc in accounts:
-                        self.vault.add_account(acc)
-                    show_snack_bar(
-                        self.app_page,
-                        ft.SnackBar(
-                            content=ft.Text(
-                                f"Imported {len(accounts)} accounts"
-                            ),
-                            bgcolor=ft.Colors.GREEN,
-                        ),
-                    )
-                except Exception as ex:
-                    show_snack_bar(
-                        self.app_page,
-                        ft.SnackBar(
-                            content=ft.Text(f"Import failed: {ex}"),
-                            bgcolor=ft.Colors.RED,
-                        ),
-                    )
-
-        file_picker = ft.FilePicker(on_result=_on_pick)
-        self.app_page.overlay.append(file_picker)
-        self.app_page.update()
-        file_picker.pick_files(
-            dialog_title="Select JSON File",
-            file_type=ft.FilePickerFileType.CUSTOM,
-            allowed_extensions=["json"],
-        )
-
-    def _import_uris(self, e) -> None:
-        uri_field = ft.TextField(
-            label="URI List",
-            hint_text="Paste otpauth:// URIs (one per line)",
-            multiline=True,
-            min_lines=4,
-            max_lines=8,
-            border_radius=12,
-        )
-
-        def _do_import(e):
+        def confirm(e):
+            if not self._current() or self._pending is not accounts or not self._pending:
+                return
             try:
-                from src.utils.export_import import import_uri_list
+                count = self.vault.import_accounts(self._pending)
+            except Exception:
+                message = "Import failed. No accounts were added."
+            else:
+                message = f"Imported {count} accounts"
+            self._close()
+            _notify(self.app_page, message)
 
-                accounts = import_uri_list(uri_field.value)
-                for acc in accounts:
-                    self.vault.add_account(acc)
-                dialog.open = False
-                show_snack_bar(
-                    self.app_page,
-                    ft.SnackBar(
-                        content=ft.Text(
-                            f"Imported {len(accounts)} accounts"
-                        ),
-                        bgcolor=ft.Colors.GREEN,
-                    ),
-                )
-            except Exception as ex:
-                show_snack_bar(
-                    self.app_page,
-                    ft.SnackBar(
-                        content=ft.Text(f"Import failed: {ex}"),
-                        bgcolor=ft.Colors.RED,
-                    ),
-                )
-            self.app_page.update()
-
-        dialog = ft.AlertDialog(
-            title=ft.Text("Import from URI List", weight=ft.FontWeight.W_700),
-            content=ft.Column(
-                controls=[
-                    ft.Text("Paste otpauth:// URIs:"),
-                    uri_field,
-                ],
-                spacing=12,
-                tight=True,
-            ),
-            shape=ft.RoundedRectangleBorder(radius=16),
-            actions=[
-                ft.TextButton(
-                    "Cancel",
-                    on_click=lambda _: setattr(dialog, "open", False)
-                    or self.app_page.update(),
-                ),
-                ft.TextButton("Import", on_click=_do_import),
-            ],
-        )
-        self.app_page.overlay.append(dialog)
-        dialog.open = True
-        self.app_page.update()
+        self._prompt("Confirm import", ft.Text(message), "Import", confirm)

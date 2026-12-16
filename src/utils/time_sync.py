@@ -7,7 +7,6 @@ which could cause TOTP code mismatches.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Optional
 
 
 @dataclass
@@ -15,8 +14,8 @@ class TimeSyncResult:
     """Result of a time synchronization check."""
 
     system_time: float       # Unix timestamp from system
-    ntp_time: Optional[float]  # Unix timestamp from NTP server
-    offset: Optional[float]  # Difference in seconds (positive = system ahead)
+    ntp_time: float | None  # Unix timestamp from NTP server
+    offset: float | None  # Difference in seconds (positive = system ahead)
     is_synced: bool          # True if offset is within acceptable range
     acceptable_drift: int    # Max acceptable drift in seconds
 

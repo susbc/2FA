@@ -6,10 +6,8 @@ Reference: https://docs.github.com/en/rest
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Optional
 
 import httpx
-
 
 
 @dataclass
@@ -17,10 +15,10 @@ class GitHubUser:
     """GitHub user information."""
 
     login: str
-    name: Optional[str]
-    email: Optional[str]
+    name: str | None
+    email: str | None
     avatar_url: str
-    two_factor_enabled: bool
+    two_factor_enabled: bool | None
     id: int
 
 
@@ -65,17 +63,28 @@ class GitHubAPI:
                 headers=self._headers(token),
             )
 
+        return self._parse_user(resp)
+
+    async def get_user_async(self, token: str) -> GitHubUser:
+        """Fetch the authenticated user without blocking the app event loop."""
+        async with httpx.AsyncClient() as client:
+            resp = await client.get(f"{self.API_BASE}/user", headers=self._headers(token))
+        return self._parse_user(resp)
+
+    @staticmethod
+    def _parse_user(resp: httpx.Response) -> GitHubUser:
         if resp.status_code != 200:
-            raise GitHubAPIError(f"Failed to get user: {resp.status_code} {resp.text}")
+            raise GitHubAPIError(f"Failed to get user: {resp.status_code}")
 
         data = resp.json()
+        status = data.get("two_factor_authentication")
 
         return GitHubUser(
             login=data["login"],
             name=data.get("name"),
             email=data.get("email"),
             avatar_url=data.get("avatar_url", ""),
-            two_factor_enabled=data.get("two_factor_authentication", False),
+            two_factor_enabled=status if isinstance(status, bool) else None,
             id=data["id"],
         )
 
@@ -92,7 +101,7 @@ class GitHubAPI:
         return {
             "login": user.login,
             "two_factor_enabled": user.two_factor_enabled,
-            "has_totp": True if user.two_factor_enabled else None,  # Can't distinguish methods via API
+            "has_totp": None,  # The response does not identify the 2FA method.
         }
 
     def list_orgs(self, token: str) -> list[dict]:

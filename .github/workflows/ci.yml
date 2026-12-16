@@ -1,0 +1,31 @@
+name: Tests and lint
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: |
+            pyproject.toml
+            extensions/flet_qr_scanner/pyproject.toml
+      - name: Install project and local scanner
+        run: python -m pip install -e ./extensions/flet_qr_scanner -e ".[dev]"
+      - name: Lint
+        run: ruff check .
+      - name: Test with coverage
+        run: python -m pytest -q --cov=src --cov-report=term-missing

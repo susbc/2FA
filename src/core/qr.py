@@ -1,8 +1,7 @@
 """QR code scanning and generation for otpauth:// URIs.
 
 Uses:
-  - Pillow + pyzbar for decoding QR images (works on desktop and, via Flet's
-    mobile binary package index, on Android too)
+  - Pillow + ZXing on desktop, or Flet's native zbar package on mobile
   - qrcode for generation
 
 Live camera scanning on mobile is handled separately by the native
@@ -14,7 +13,6 @@ from __future__ import annotations
 
 from io import BytesIO
 from pathlib import Path
-from typing import Optional
 
 import qrcode
 
@@ -68,7 +66,7 @@ def generate_qr_file(uri: str, output_path: Path, size: int = 200) -> None:
     img.save(str(output_path))
 
 
-def _decode_qr(image) -> Optional[str]:
+def _decode_qr(image) -> str | None:
     """Decode a QR code from a PIL image, preferring otpauth:// payloads.
 
     Args:
@@ -77,23 +75,36 @@ def _decode_qr(image) -> Optional[str]:
     Returns:
         The decoded string, or ``None`` if no QR code is found.
     """
-    from pyzbar import pyzbar
+    try:
+        import zxingcpp
+    except ImportError:
+        # Flet mobile supplies libzbar. Avoid loading Homebrew zbar on macOS,
+        # where even decoding a blank image can crash the Python process.
+        import sys
 
-    decoded = pyzbar.decode(image)
+        if sys.platform == "darwin":
+            raise RuntimeError("Install zxing-cpp to scan images on macOS") from None
+        from pyzbar import pyzbar
 
-    # Prefer an otpauth:// payload when several codes are present.
-    for obj in decoded:
-        data = obj.data.decode("utf-8")
-        if data.startswith("otpauth://"):
-            return data
+        payloads = (obj.data for obj in pyzbar.decode(image, symbols=[pyzbar.ZBarSymbol.QRCODE]))
+    else:
+        results = zxingcpp.read_barcodes(image.convert("L"), formats=zxingcpp.BarcodeFormat.QRCode)
+        payloads = (obj.bytes for obj in results)
 
-    if decoded:
-        return decoded[0].data.decode("utf-8")
+    first = None
+    for payload in payloads:
+        try:
+            text = payload.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        if text.startswith("otpauth://"):
+            return text
+        if first is None:
+            first = text
+    return first
 
-    return None
 
-
-def scan_qr_from_image(image_path: Path) -> Optional[str]:
+def scan_qr_from_image(image_path: Path) -> str | None:
     """Scan a QR code from an image file.
 
     Args:
@@ -104,8 +115,8 @@ def scan_qr_from_image(image_path: Path) -> Optional[str]:
     """
     try:
         from PIL import Image
-    except ImportError:
-        raise RuntimeError("Pillow and pyzbar are required for QR scanning")
+    except ImportError as exc:
+        raise RuntimeError("Pillow is required for QR scanning") from exc
 
     try:
         with Image.open(image_path) as img:
@@ -114,7 +125,7 @@ def scan_qr_from_image(image_path: Path) -> Optional[str]:
         return None
 
 
-def scan_qr_from_bytes(image_bytes: bytes) -> Optional[str]:
+def scan_qr_from_bytes(image_bytes: bytes) -> str | None:
     """Scan a QR code from raw image bytes.
 
     Args:
@@ -125,8 +136,8 @@ def scan_qr_from_bytes(image_bytes: bytes) -> Optional[str]:
     """
     try:
         from PIL import Image, UnidentifiedImageError
-    except ImportError:
-        raise RuntimeError("Pillow and pyzbar are required for QR scanning")
+    except ImportError as exc:
+        raise RuntimeError("Pillow is required for QR scanning") from exc
 
     try:
         with Image.open(BytesIO(image_bytes)) as img:

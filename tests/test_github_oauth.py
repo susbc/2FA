@@ -6,7 +6,7 @@ httpx is faked via a lightweight stub client so no network calls are made.
 import pytest
 
 import src.github.oauth as oauth_mod
-from src.github.oauth import GitHubOAuth, GitHubOAuthError, DeviceCodeResponse
+from src.github.oauth import DeviceCodeResponse, GitHubOAuth, GitHubOAuthError
 
 
 class FakeResponse:
@@ -102,9 +102,7 @@ class TestDeviceFlowStart:
             GitHubOAuth("cid").device_flow_start()
 
     def test_error_payload_raises(self, patch_httpx):
-        patch_httpx(
-            [FakeResponse(200, {"error": "bad", "error_description": "nope"})]
-        )
+        patch_httpx([FakeResponse(200, {"error": "bad", "error_description": "nope"})])
         with pytest.raises(GitHubOAuthError, match="nope"):
             GitHubOAuth("cid").device_flow_start()
 
@@ -175,17 +173,15 @@ class TestDeviceFlowPoll:
             GitHubOAuth("cid").device_flow_poll("dev", interval=0)
 
     def test_unexpected_error_raises(self, patch_httpx):
-        patch_httpx(
-            [FakeResponse(200, {"error": "boom", "error_description": "kaboom"})]
-        )
+        patch_httpx([FakeResponse(200, {"error": "boom", "error_description": "kaboom"})])
         with pytest.raises(GitHubOAuthError, match="boom"):
             GitHubOAuth("cid").device_flow_poll("dev", interval=0)
 
-    def test_client_secret_included_when_present(self, patch_httpx):
+    def test_device_flow_never_sends_client_secret(self, patch_httpx):
         client = patch_httpx([FakeResponse(200, {"access_token": "t"})])
         GitHubOAuth("cid", client_secret="sec").device_flow_poll("dev", interval=0)
         _, data = client.calls[0]
-        assert data["client_secret"] == "sec"
+        assert "client_secret" not in data
         assert data["device_code"] == "dev"
 
 
@@ -205,17 +201,32 @@ class TestAuthorizationCodeFlow:
             GitHubOAuth("cid").exchange_code("code")
 
     def test_exchange_code_success(self, patch_httpx):
-        patch_httpx(
-            [FakeResponse(200, {"access_token": "t", "scope": "read:user"})]
-        )
+        patch_httpx([FakeResponse(200, {"access_token": "t", "scope": "read:user"})])
         token = GitHubOAuth("cid", client_secret="sec").exchange_code("code")
         assert token.access_token == "t"
         assert token.scope == "read:user"
 
     def test_exchange_code_error_raises(self, patch_httpx):
         patch_httpx(
-            [FakeResponse(200, {"error": "bad_verification_code",
-                                "error_description": "invalid"})]
+            [FakeResponse(200, {"error": "bad_verification_code", "error_description": "invalid"})]
         )
         with pytest.raises(GitHubOAuthError, match="invalid"):
             GitHubOAuth("cid", client_secret="sec").exchange_code("code")
+
+
+async def test_device_flow_deadline_prevents_late_request(monkeypatch):
+    """There is no reason to poll again if the code expires before the next poll."""
+    import httpx
+
+    calls = []
+
+    def handle(request):
+        calls.append(request)
+        return httpx.Response(200, json={"access_token": "too late"})
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda: client(transport=httpx.MockTransport(handle)))
+    device = DeviceCodeResponse("code", "user", "https://github.com/login/device", 2, 5)
+    with pytest.raises(GitHubOAuthError, match="timed out"):
+        await GitHubOAuth("cid").device_flow_poll_async(device)
+    assert not calls

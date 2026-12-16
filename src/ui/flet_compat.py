@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from inspect import isawaitable
 from typing import Any
 
 import flet as ft
@@ -14,34 +15,32 @@ def show_snack_bar(page: ft.Page, snack_bar: ft.SnackBar) -> None:
         legacy_show(snack_bar)
         return
 
+    if hasattr(page, "show_dialog"):
+        page.show_dialog(snack_bar)
+        return
     page.overlay.append(snack_bar)
     snack_bar.open = True
     page.update()
 
 
-def set_clipboard(page: ft.Page, text: str) -> None:
-    """Set clipboard text on both legacy and current Flet versions."""
-    legacy_set = getattr(page, "set_clipboard", None)
-    if callable(legacy_set):
-        legacy_set(text)
-        return
-
-    clipboard = getattr(page, "clipboard", None)
-    if clipboard is None:
-        raise RuntimeError("Flet clipboard service is not available")
-    clipboard.set(text)
+async def set_clipboard(page: ft.Page, text: str) -> None:
+    """Wait for the active clipboard service before reporting success."""
+    legacy = getattr(page, "set_clipboard", None)
+    if callable(legacy):
+        result = legacy(text)
+    else:
+        result = ft.Clipboard().set(text)
+    if isawaitable(result):
+        await result
 
 
-def get_clipboard(page: ft.Page) -> str | None:
-    """Get clipboard text on both legacy and current Flet versions."""
-    legacy_get = getattr(page, "get_clipboard", None)
-    if callable(legacy_get):
-        return legacy_get()
-
-    clipboard = getattr(page, "clipboard", None)
-    if clipboard is None:
-        return None
-    return clipboard.get()
+async def get_clipboard(page: ft.Page) -> str | None:
+    legacy = getattr(page, "get_clipboard", None)
+    if callable(legacy):
+        result = legacy()
+    else:
+        result = ft.Clipboard().get()
+    return await result if isawaitable(result) else result
 
 
 def set_window_size(page: ft.Page, width: int, height: int) -> None:

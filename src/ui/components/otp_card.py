@@ -10,7 +10,8 @@ countdown ring that shifts colour as time runs out.
 
 from __future__ import annotations
 
-from typing import Callable, Optional
+import time
+from collections.abc import Awaitable, Callable
 
 import flet as ft
 
@@ -25,12 +26,14 @@ class OTPCard(ft.GestureDetector):
     def __init__(
         self,
         account: OTPAccount,
-        on_copy: Optional[Callable[[str], None]] = None,
-        on_long_press: Optional[Callable[[OTPAccount], None]] = None,
+        on_copy: Callable[[OTPAccount], Awaitable[None]] | None = None,
+        on_long_press: Callable[[OTPAccount], None] | None = None,
+        on_advance: Callable[[OTPAccount], None] | None = None,
     ):
         self.account = account
         self._on_copy = on_copy
         self._on_long_press = on_long_press
+        self._last_step: int | None = None
 
         issuer_color = get_color_for_issuer(account.issuer)
 
@@ -53,6 +56,12 @@ class OTPCard(ft.GestureDetector):
             color=issuer_color,
             bgcolor=ft.Colors.with_opacity(0.08, issuer_color),
         )
+        self._next_button = None
+        if account.otp_type == OTPType.HOTP:
+            self._next_button = ft.TextButton(
+                "Next code",
+                on_click=lambda _: on_advance(account) if on_advance else None,
+            )
 
         # Issuer icon inside a tinted circular badge
         icon = get_icon_for_issuer(account.issuer)
@@ -133,9 +142,7 @@ class OTPCard(ft.GestureDetector):
                                     controls=[
                                         self._code_text,
                                         ft.Container(expand=True),
-                                        self._countdown_ring
-                                        if account.otp_type == OTPType.TOTP
-                                        else ft.Container(),
+                                        self._next_button or self._countdown_ring,
                                     ],
                                     alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
                                     vertical_alignment=ft.CrossAxisAlignment.CENTER,
@@ -172,19 +179,19 @@ class OTPCard(ft.GestureDetector):
         )
 
         # Initialize the code
-        self._update_code()
+        self.refresh()
 
-    def _update_code(self) -> None:
+    def _update_code(self, now: int | None) -> None:
         """Generate and display the current OTP code."""
-        code = OTPService.generate_for_account(self.account)
+        code = OTPService.generate_for_account(self.account, timestamp=now)
         mid = len(code) // 2
         formatted = f"{code[:mid]} {code[mid:]}"
         self._code_text.value = formatted
 
-    def _update_countdown(self) -> None:
+    def _update_countdown(self, now: int) -> None:
         """Update the countdown ring for TOTP accounts."""
         if self.account.otp_type == OTPType.TOTP:
-            remaining = OTPService.get_remaining_seconds(self.account.period)
+            remaining = self.account.period - now % self.account.period
             self._countdown_ring.value = remaining / self.account.period
 
             issuer_color = get_color_for_issuer(self.account.issuer)
@@ -198,18 +205,24 @@ class OTPCard(ft.GestureDetector):
                 self._countdown_ring.color = issuer_color
                 self._code_text.color = issuer_color
 
-    def _handle_tap(self, e) -> None:
+    async def _handle_tap(self, e) -> None:
         """Handle tap - copy code to clipboard."""
-        code = OTPService.generate_for_account(self.account)
         if self._on_copy:
-            self._on_copy(code)
+            await self._on_copy(self.account)
 
     def _handle_long_press(self, e) -> None:
         """Handle long press - show options."""
         if self._on_long_press:
             self._on_long_press(self.account)
 
-    def refresh(self) -> None:
-        """Refresh the OTP code and countdown. Call this periodically."""
-        self._update_code()
-        self._update_countdown()
+    def refresh(self, now: int | None = None) -> None:
+        """Only regenerate a code when its time step or counter changes."""
+        step = self.account.counter
+        if self.account.otp_type == OTPType.TOTP:
+            if now is None:
+                now = int(time.time())
+            step = now // self.account.period
+            self._update_countdown(now)
+        if step != self._last_step:
+            self._update_code(now)
+            self._last_step = step

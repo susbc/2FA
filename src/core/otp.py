@@ -6,9 +6,11 @@ Reference: https://github.com/pyauth/pyotp
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import base64
+import hashlib
+import time
+from dataclasses import dataclass, field
 from enum import Enum
-from typing import Optional
 
 import pyotp
 
@@ -31,17 +33,17 @@ class OTPAccount:
     id: str                          # UUID
     issuer: str                      # e.g. "GitHub"
     name: str                        # e.g. "user@email.com"
-    secret: str                      # Base32-encoded secret (plaintext, only in memory)
+    secret: str = field(repr=False)  # Never include secrets in object reprs.
     otp_type: OTPType = OTPType.TOTP
     algorithm: Algorithm = Algorithm.SHA1
     digits: int = 6
     period: int = 30                 # TOTP interval in seconds
     counter: int = 0                 # HOTP counter
-    icon: Optional[str] = None
+    icon: str | None = None
     group: str = "Default"
     is_github: bool = False
-    github_token: Optional[str] = None
-    notes: Optional[str] = None
+    github_token: str | None = field(default=None, repr=False)
+    notes: str | None = None
 
     def to_dict(self) -> dict:
         """Serialize to dict (secrets excluded)."""
@@ -61,6 +63,52 @@ class OTPAccount:
         }
 
 
+def validate_account(account: OTPAccount) -> None:
+    """Check account data from any source and normalize unpadded Base32 in place."""
+    if not isinstance(account.otp_type, OTPType) or not isinstance(account.algorithm, Algorithm):
+        raise ValueError("Unsupported OTP type or algorithm")
+    if not all(isinstance(s, str) for s in (account.id, account.name, account.issuer, account.group)):
+        raise ValueError("Invalid account details")
+    if not all(s is None or isinstance(s, str) for s in (account.notes, account.icon, account.github_token)):
+        raise ValueError("Invalid account metadata")
+    if not isinstance(account.is_github, bool):
+        raise ValueError("Invalid GitHub flag")
+    if type(account.digits) is not int or account.digits not in (6, 7, 8):
+        raise ValueError("Digits must be 6, 7 or 8")
+    if type(account.period) is not int or not 0 < account.period < 2**63:
+        raise ValueError("Period must be a positive integer")
+    if type(account.counter) is not int or not 0 <= account.counter < 2**63:
+        raise ValueError("Counter must be a non-negative integer")
+    account.secret = _normalize_secret(account.secret)
+
+
+def _normalize_secret(value: str) -> str:
+    """Keep validation consistent across PyOTP versions and input methods."""
+    if not isinstance(value, str) or not value.isascii():
+        raise ValueError("Invalid Base32 secret key")
+    secret = "".join(value.split()).upper()
+    if not secret:
+        raise ValueError("Secret key is required")
+    try:
+        padded = secret if "=" in secret else secret + "=" * (-len(secret) % 8)
+        decoded = base64.b32decode(padded)
+    except ValueError:
+        raise ValueError("Invalid Base32 secret key") from None
+    if len(decoded) < 10:
+        raise ValueError("Secret key must contain at least 80 bits (16 Base32 characters)")
+    return base64.b32encode(decoded).decode("ascii").rstrip("=")
+
+
+def _time_step(period: int, timestamp: int | None = None) -> int:
+    """RFC 6238 uses HOTP with a counter derived from Unix time."""
+    if type(period) is not int or period <= 0:
+        raise ValueError("Period must be a positive integer")
+    now = int(time.time()) if timestamp is None else timestamp
+    if type(now) is not int or now < 0:
+        raise ValueError("Timestamp must be a non-negative integer")
+    return now // period
+
+
 class OTPService:
     """OTP generation and verification service.
 
@@ -73,27 +121,12 @@ class OTPService:
         """Generate a random Base32-encoded secret key.
 
         Args:
-            length: Byte length of the random secret (default 32 = 256 bits).
+            length: Number of Base32 characters (default 32 = 160 bits).
 
         Returns:
             Base32-encoded secret string.
         """
         return pyotp.random_base32(length)
-
-    @staticmethod
-    def _build_totp(
-        secret: str,
-        algorithm: str = "SHA1",
-        digits: int = 6,
-        period: int = 30,
-    ) -> pyotp.TOTP:
-        """Build a pyotp.TOTP instance with the given parameters."""
-        return pyotp.TOTP(
-            secret,
-            digits=digits,
-            digest=algorithm.lower().replace("sha", "sha"),
-            interval=period,
-        )
 
     @staticmethod
     def _build_hotp(
@@ -103,9 +136,9 @@ class OTPService:
     ) -> pyotp.HOTP:
         """Build a pyotp.HOTP instance with the given parameters."""
         return pyotp.HOTP(
-            secret,
+            _normalize_secret(secret),
             digits=digits,
-            digest=algorithm.lower().replace("sha", "sha"),
+            digest=getattr(hashlib, Algorithm(algorithm.upper()).value.lower()),
         )
 
     @classmethod
@@ -115,6 +148,8 @@ class OTPService:
         algorithm: str = "SHA1",
         digits: int = 6,
         period: int = 30,
+        *,
+        timestamp: int | None = None,
     ) -> str:
         """Generate the current TOTP code.
 
@@ -123,12 +158,14 @@ class OTPService:
             algorithm: Hash algorithm (SHA1/SHA256/SHA512).
             digits: Number of digits in the code.
             period: Time step in seconds.
+            timestamp: Unix seconds, defaulting to the current time.
 
         Returns:
             Current OTP code string (e.g. "492039").
         """
-        totp = cls._build_totp(secret, algorithm, digits, period)
-        return totp.now()
+        # Explicit steps also support providers with periods above PyOTP's
+        # TOTP constructor limit and avoid local-time conversions on older releases.
+        return cls.generate_hotp(secret, _time_step(period, timestamp), algorithm, digits)
 
     @classmethod
     def verify_totp(
@@ -153,8 +190,9 @@ class OTPService:
         Returns:
             True if the code is valid.
         """
-        totp = cls._build_totp(secret, algorithm, digits, period)
-        return totp.verify(code, valid_window=window)
+        step = _time_step(period)
+        start = max(0, step - window)
+        return cls.verify_hotp(secret, code, start, algorithm, digits, window=step + window - start)
 
     @classmethod
     def generate_hotp(
@@ -186,7 +224,7 @@ class OTPService:
         hotp = cls._build_hotp(secret, algorithm, digits)
         # pyotp HOTP.verify doesn't support valid_window, so check manually
         for i in range(counter, counter + window + 1):
-            if hotp.verify(code, i):
+            if hotp.verify(code, counter=i):
                 return True
         return False
 
@@ -198,17 +236,19 @@ class OTPService:
             period: Time step in seconds.
 
         Returns:
-            Seconds remaining (0 to period-1).
+            Seconds remaining (1 to period, inclusive).
         """
-        import time
+        if period <= 0:
+            raise ValueError("Period must be a positive integer")
         return period - int(time.time()) % period
 
     @classmethod
-    def generate_for_account(cls, account: OTPAccount) -> str:
+    def generate_for_account(cls, account: OTPAccount, *, timestamp: int | None = None) -> str:
         """Generate the current OTP code for an account.
 
         Args:
             account: The OTPAccount to generate a code for.
+            timestamp: The same tick used for the displayed countdown.
 
         Returns:
             Current OTP code string.
@@ -219,6 +259,7 @@ class OTPService:
                 account.algorithm.value,
                 account.digits,
                 account.period,
+                timestamp=timestamp,
             )
         else:
             return cls.generate_hotp(

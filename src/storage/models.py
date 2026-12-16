@@ -1,7 +1,6 @@
 """SQLModel data models for the 2FA database."""
 
 from datetime import datetime, timezone
-from typing import Optional
 
 from sqlmodel import Field, SQLModel
 
@@ -41,11 +40,11 @@ class OTPAccountModel(SQLModel, table=True):
     digits: int = 6
     period: int = 30                             # TOTP interval (seconds)
     counter: int = 0                             # HOTP counter
-    icon: Optional[str] = None                   # Icon identifier
+    icon: str | None = None                   # Icon identifier
     group: str = "Default"                       # Account group
     is_github: bool = False                      # GitHub account flag
-    github_token_encrypted: Optional[bytes] = None  # Encrypted GitHub OAuth token
-    notes: Optional[str] = None                  # User notes
+    github_token_encrypted: bytes | None = None  # Encrypted GitHub OAuth token
+    notes: str | None = None                  # User notes
     created_at: datetime = Field(default_factory=_utcnow)
     updated_at: datetime = Field(default_factory=_utcnow)
 

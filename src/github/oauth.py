@@ -9,9 +9,9 @@ Reference: https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/author
 
 from __future__ import annotations
 
+import asyncio
 import time
-from dataclasses import dataclass
-from typing import Optional
+from dataclasses import dataclass, field
 
 import httpx
 
@@ -20,8 +20,8 @@ import httpx
 class DeviceCodeResponse:
     """Response from GitHub Device Flow initiation."""
 
-    device_code: str
-    user_code: str
+    device_code: str = field(repr=False)
+    user_code: str = field(repr=False)
     verification_uri: str
     expires_in: int
     interval: int  # Minimum polling interval in seconds
@@ -31,7 +31,7 @@ class DeviceCodeResponse:
 class TokenResponse:
     """GitHub OAuth token response."""
 
-    access_token: str
+    access_token: str = field(repr=False)
     token_type: str
     scope: str
 
@@ -51,8 +51,7 @@ class GitHubOAuth:
         print(f"Go to {device.verification_uri} and enter: {device.user_code}")
 
         # Poll for authorization
-        token = oauth.device_flow_poll(device)
-        print(f"Got token: {token.access_token[:10]}...")
+        token = oauth.device_flow_poll(device.device_code, device.interval, device.expires_in)
     """
 
     # GitHub API endpoints
@@ -61,25 +60,25 @@ class GitHubOAuth:
     AUTHORIZE_URL = "https://github.com/login/oauth/authorize"
     API_BASE = "https://api.github.com"
 
-    DEFAULT_SCOPES = ["read:user", "user:email"]
+    DEFAULT_SCOPES = ("read:user", "user:email")
 
     def __init__(
         self,
         client_id: str,
-        client_secret: Optional[str] = None,
+        client_secret: str | None = None,
     ):
         """Initialize GitHub OAuth client.
 
         Args:
             client_id: GitHub OAuth App client ID.
-            client_secret: GitHub OAuth App client secret (optional for Device Flow).
+            client_secret: Used only for the authorization code flow.
         """
         self.client_id = client_id
         self.client_secret = client_secret
 
     def device_flow_start(
         self,
-        scopes: Optional[list[str]] = None,
+        scopes: list[str] | None = None,
     ) -> DeviceCodeResponse:
         """Start the GitHub Device Flow.
 
@@ -89,30 +88,32 @@ class GitHubOAuth:
         Returns:
             DeviceCodeResponse with user_code and verification_uri.
         """
-        scopes = scopes or self.DEFAULT_SCOPES
+        with httpx.Client() as client:
+            resp = client.post(self.DEVICE_CODE_URL, **self._device_request(scopes))
+        return self._parse_device(resp)
 
-        headers = {"Accept": "application/json"}
-        data = {
-            "client_id": self.client_id,
-            "scope": " ".join(scopes),
+    async def device_flow_start_async(self) -> DeviceCodeResponse:
+        async with httpx.AsyncClient() as client:
+            resp = await client.post(self.DEVICE_CODE_URL, **self._device_request())
+        return self._parse_device(resp)
+
+    def _device_request(self, scopes: list[str] | None = None) -> dict:
+        return {
+            "headers": {"Accept": "application/json"},
+            "data": {"client_id": self.client_id, "scope": " ".join(scopes or self.DEFAULT_SCOPES)},
         }
 
-        with httpx.Client() as client:
-            resp = client.post(
-                self.DEVICE_CODE_URL,
-                headers=headers,
-                data=data,
-            )
-
+    @staticmethod
+    def _parse_device(resp: httpx.Response) -> DeviceCodeResponse:
         if resp.status_code != 200:
-            raise GitHubOAuthError(
-                f"Device flow start failed: {resp.status_code} {resp.text}"
-            )
+            raise GitHubOAuthError(f"Device flow start failed: {resp.status_code}")
 
         result = resp.json()
 
         if "error" in result:
-            raise GitHubOAuthError(f"GitHub error: {result.get('error_description', result['error'])}")
+            raise GitHubOAuthError(
+                f"GitHub error: {result.get('error_description', result['error'])}"
+            )
 
         return DeviceCodeResponse(
             device_code=result["device_code"],
@@ -141,67 +142,71 @@ class GitHubOAuth:
         Raises:
             GitHubOAuthError: If authorization fails or times out.
         """
-        headers = {"Accept": "application/json"}
+        deadline = time.monotonic() + timeout
+        with httpx.Client() as client:
+            while True:
+                time.sleep(self._poll_delay(deadline, interval))
+                self._poll_delay(deadline, 0)
+                resp = client.post(self.TOKEN_URL, **self._token_request(device_code))
+                result = self._parse_poll(resp, interval)
+                if isinstance(result, TokenResponse):
+                    return result
+                interval = result
+
+    async def device_flow_poll_async(self, device: DeviceCodeResponse) -> TokenResponse:
+        """Allow cancellation both while waiting and during HTTP requests."""
+        deadline = time.monotonic() + device.expires_in
+        interval = device.interval
+        async with httpx.AsyncClient() as client:
+            while True:
+                await asyncio.sleep(self._poll_delay(deadline, interval))
+                self._poll_delay(deadline, 0)
+                resp = await client.post(self.TOKEN_URL, **self._token_request(device.device_code))
+                result = self._parse_poll(resp, interval)
+                if isinstance(result, TokenResponse):
+                    return result
+                interval = result
+
+    @staticmethod
+    def _poll_delay(deadline: float, interval: int) -> int:
+        if time.monotonic() + interval >= deadline:
+            raise GitHubOAuthError("Device flow timed out waiting for authorization")
+        return interval
+
+    def _token_request(self, device_code: str) -> dict:
         data = {
             "client_id": self.client_id,
             "device_code": device_code,
             "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
         }
+        return {"headers": {"Accept": "application/json"}, "data": data}
 
-        if self.client_secret:
-            data["client_secret"] = self.client_secret
-
-        start_time = time.time()
-        current_interval = interval
-
-        with httpx.Client() as client:
-            while True:
-                elapsed = time.time() - start_time
-                if elapsed > timeout:
-                    raise GitHubOAuthError("Device flow timed out waiting for authorization")
-
-                time.sleep(current_interval)
-
-                resp = client.post(
-                    self.TOKEN_URL,
-                    headers=headers,
-                    data=data,
-                )
-
-                result = resp.json()
-
-                if resp.status_code == 200 and "access_token" in result:
-                    return TokenResponse(
-                        access_token=result["access_token"],
-                        token_type=result.get("token_type", "bearer"),
-                        scope=result.get("scope", ""),
-                    )
-
-                error = result.get("error", "")
-
-                if error == "authorization_pending":
-                    # Still waiting, keep polling
-                    continue
-                elif error == "slow_down":
-                    # GitHub says we're polling too fast
-                    current_interval = result.get("interval", current_interval + 5)
-                    continue
-                elif error == "expired_token":
-                    raise GitHubOAuthError(
-                        "Device code expired. Please restart the authorization flow."
-                    )
-                elif error == "access_denied":
-                    raise GitHubOAuthError("User denied the authorization request.")
-                else:
-                    raise GitHubOAuthError(
-                        f"Unexpected error: {error} - {result.get('error_description', '')}"
-                    )
+    @staticmethod
+    def _parse_poll(resp: httpx.Response, interval: int) -> TokenResponse | int:
+        """Return the access token or the delay before the next poll."""
+        result = resp.json()
+        if resp.status_code == 200 and "access_token" in result:
+            return TokenResponse(
+                access_token=result["access_token"],
+                token_type=result.get("token_type", "bearer"),
+                scope=result.get("scope", ""),
+            )
+        error = result.get("error", "")
+        if error == "authorization_pending":
+            return interval
+        if error == "slow_down":
+            return max(interval + 5, result.get("interval", 0))
+        if error == "expired_token":
+            raise GitHubOAuthError("Device code expired. Please restart the authorization flow.")
+        if error == "access_denied":
+            raise GitHubOAuthError("User denied the authorization request.")
+        raise GitHubOAuthError(f"Unexpected error: {error}")
 
     def get_authorization_url(
         self,
-        scopes: Optional[list[str]] = None,
-        state: Optional[str] = None,
-        redirect_uri: Optional[str] = None,
+        scopes: list[str] | None = None,
+        state: str | None = None,
+        redirect_uri: str | None = None,
     ) -> str:
         """Generate the Authorization Code Flow URL.
 
@@ -228,7 +233,7 @@ class GitHubOAuth:
         query = "&".join(f"{k}={v}" for k, v in params.items())
         return f"{self.AUTHORIZE_URL}?{query}"
 
-    def exchange_code(self, code: str, redirect_uri: Optional[str] = None) -> TokenResponse:
+    def exchange_code(self, code: str, redirect_uri: str | None = None) -> TokenResponse:
         """Exchange an authorization code for an access token.
 
         Args:

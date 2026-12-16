@@ -13,15 +13,33 @@ Reference: https://github.com/google/google-authenticator/wiki/Key-Uri-Format
 
 from __future__ import annotations
 
-import re
 import uuid
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
-from src.core.otp import OTPAccount, OTPType, Algorithm
+from src.core.otp import Algorithm, OTPAccount, OTPType, validate_account
 
 
-# Pattern to parse label: "Issuer:AccountName" or just "AccountName"
-_LABEL_PATTERN = re.compile(r"^(?:(.+?):)?(.+)$")
+def _parse_label(path: str, issuer: str | None) -> tuple[str, str]:
+    """Distinguish an encoded separator from a colon inside an exported name."""
+    # Older exports left slashes unescaped. Only the first slash belongs to the URI.
+    raw = path.removeprefix("/")
+    if not path or (not raw and issuer is None):
+        raise ValueError("Missing account label")
+
+    label = unquote(raw)
+    if issuer and label.startswith(f"{issuer}:"):
+        return issuer, label[len(issuer) + 1 :]
+
+    # Our exporter escapes each part separately and uses a literal delimiter.
+    # Other authenticators may encode the entire label, including the delimiter.
+    if ":" in raw:
+        prefix, name = raw.split(":", 1)
+        return issuer if issuer is not None else unquote(prefix), unquote(name)
+    if issuer is None and ":" in label:
+        prefix, name = label.split(":", 1)
+        return prefix, name
+    # An explicit empty issuer is meaningful for names such as "team:alice".
+    return issuer or "", label
 
 
 def parse_otpauth_uri(uri: str) -> OTPAccount:
@@ -47,17 +65,8 @@ def parse_otpauth_uri(uri: str) -> OTPAccount:
         raise ValueError(f"Invalid OTP type: {otp_type_str}")
     otp_type = OTPType(otp_type_str)
 
-    # Parse label: "/Issuer:Account" or "/Account"
-    label = unquote(parsed.path.lstrip("/"))
-    match = _LABEL_PATTERN.match(label)
-    if not match:
-        raise ValueError(f"Invalid label: {label}")
-
-    issuer_from_label = match.group(1)  # May be None
-    account_name = match.group(2)
-
-    # Parse query parameters
-    params = parse_qs(parsed.query)
+    params = parse_qs(parsed.query, keep_blank_values=True)
+    issuer, account_name = _parse_label(parsed.path, params.get("issuer", [None])[0])
 
     # Required: secret
     secret = params.get("secret", [None])[0]
@@ -65,7 +74,6 @@ def parse_otpauth_uri(uri: str) -> OTPAccount:
         raise ValueError("Missing required parameter: secret")
 
     # Optional parameters
-    issuer = params.get("issuer", [issuer_from_label])[0] or ""
     algorithm_str = params.get("algorithm", ["SHA1"])[0].upper()
     digits = int(params.get("digits", ["6"])[0])
     period = int(params.get("period", ["30"])[0])
@@ -75,16 +83,16 @@ def parse_otpauth_uri(uri: str) -> OTPAccount:
     try:
         algorithm = Algorithm(algorithm_str)
     except ValueError:
-        raise ValueError(f"Unsupported algorithm: {algorithm_str}")
+        raise ValueError(f"Unsupported algorithm: {algorithm_str}") from None
 
     # Detect GitHub accounts
     is_github = issuer.lower() in ("github", "github.com") or "github" in account_name.lower()
 
-    return OTPAccount(
+    account = OTPAccount(
         id=str(uuid.uuid4()),
         issuer=issuer,
         name=account_name,
-        secret=secret.upper(),  # Normalize to uppercase Base32
+        secret=secret,
         otp_type=otp_type,
         algorithm=algorithm,
         digits=digits,
@@ -92,6 +100,8 @@ def parse_otpauth_uri(uri: str) -> OTPAccount:
         counter=counter,
         is_github=is_github,
     )
+    validate_account(account)
+    return account
 
 
 def to_provisioning_uri(
@@ -108,10 +118,9 @@ def to_provisioning_uri(
         otpauth:// URI string compatible with authenticator apps.
     """
     # Build label
+    label = quote(account.name, safe="")
     if include_issuer_in_label and account.issuer:
-        label = f"{quote(account.issuer)}:{quote(account.name)}"
-    else:
-        label = quote(account.name)
+        label = f"{quote(account.issuer, safe='')}:{label}"
 
     # Build query parameters
     params = {

@@ -1,6 +1,7 @@
 """Tests for cryptographic operations."""
 
 import pytest
+from cryptography.fernet import InvalidToken
 
 from src.core.crypto import (
     KeyDerivationParams,
@@ -74,7 +75,7 @@ class TestFernetEncryption:
         fernet2 = create_fernet(key2)
 
         ciphertext = encrypt(fernet1, "secret")
-        with pytest.raises(Exception):
+        with pytest.raises(InvalidToken):
             decrypt(fernet2, ciphertext)
 
 

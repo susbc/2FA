@@ -1,8 +1,10 @@
-"""Clipboard utilities with auto-clear support."""
+"""Clipboard operations run on the page's event loop."""
 
 from __future__ import annotations
 
-import threading
+import asyncio
+import hashlib
+import logging
 
 import flet as ft
 
@@ -10,32 +12,34 @@ from src.config import Config
 from src.ui.flet_compat import get_clipboard, set_clipboard, show_snack_bar
 
 
-def copy_to_clipboard(page: ft.Page, text: str, clear_after: int | None = None) -> None:
-    """Copy text to clipboard with optional auto-clear.
+async def _clear_later(page: ft.Page, digest: bytes, delay: int) -> None:
+    # Keep only a fingerprint during the delay, especially for plaintext exports.
+    await asyncio.sleep(delay)
+    try:
+        current = await get_clipboard(page)
+        if current is not None and hashlib.sha256(current.encode()).digest() == digest:
+            await set_clipboard(page, "")
+    except Exception:
+        # The OS may restrict clipboard access after the app loses focus.
+        logging.getLogger(__name__).warning("Could not clear the clipboard")
 
-    Args:
-        page: Flet page instance.
-        text: Text to copy.
-        clear_after: Seconds to wait before clearing (0 to disable).
-    """
+
+async def copy_to_clipboard(page: ft.Page, text: str, clear_after: int | None = None) -> bool:
+    """Copy and schedule at most one clear per page, preserving newer clipboard data."""
     if clear_after is None:
         clear_after = Config.CLIPBOARD_CLEAR_SECONDS
+    try:
+        await set_clipboard(page, text)
+    except Exception:
+        show_snack_bar(page, ft.SnackBar(content=ft.Text("Could not copy to clipboard")))
+        return False
 
-    set_clipboard(page, text)
-    show_snack_bar(
-        page,
-        ft.SnackBar(
-            content=ft.Text("Copied to clipboard"),
-            duration=2000,
-        ),
-    )
-
+    previous = getattr(page, "_clipboard_clear_task", None)
+    if previous:
+        previous.cancel()
+    page._clipboard_clear_task = None
     if clear_after > 0:
-        def _clear():
-            current = get_clipboard(page)
-            if current == text:
-                set_clipboard(page, "")
-
-        timer = threading.Timer(clear_after, _clear)
-        timer.daemon = True
-        timer.start()
+        digest = hashlib.sha256(text.encode()).digest()
+        page._clipboard_clear_task = asyncio.create_task(_clear_later(page, digest, clear_after))
+    show_snack_bar(page, ft.SnackBar(content=ft.Text("Copied to clipboard"), duration=2000))
+    return True

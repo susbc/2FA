@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import flet as ft
 
-
 # ---------------------------------------------------------------------------
 # Brand gradient palette (reused across screens / cards / buttons)
 # ---------------------------------------------------------------------------
@@ -63,6 +62,18 @@ SURFACE_GRADIENT_LIGHT = ft.LinearGradient(
     ],
     tile_mode=ft.GradientTileMode.CLAMP,
 )
+
+
+def brand_logo(size: int) -> ft.Image:
+    return ft.Image(
+        src="icon.png",
+        width=size,
+        height=size,
+        fit=ft.BoxFit.CONTAIN,
+        cache_width=size * 3,
+        semantics_label="溯算编程 · Susuan Programming",
+        error_content=ft.Icon(ft.Icons.SHIELD, size=size * 0.65, color="#2563EB"),
+    )
 
 
 def get_theme() -> ft.Theme:
