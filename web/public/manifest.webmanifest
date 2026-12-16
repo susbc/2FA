@@ -1,0 +1,17 @@
+{
+  "id": "./",
+  "name": "2FA Authenticator",
+  "short_name": "2FA",
+  "lang": "zh-CN",
+  "description": "离线生成两步验证码，在本机加密保存账户，支持加密备份与恢复。",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#f5f9fa",
+  "theme_color": "#f5f9fa",
+  "icons": [
+    { "src": "./icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "./icon-512.png", "sizes": "512x512", "type": "image/png" },
+    { "src": "./icon-maskable.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}

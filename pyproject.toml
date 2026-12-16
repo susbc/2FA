@@ -76,6 +76,7 @@ target_arch = "arm64-v8a,armeabi-v7a,x86_64"
 
 [tool.flet.app]
 exclude = [
+    "web",
     "tests",
     "docs",
     "scripts",
