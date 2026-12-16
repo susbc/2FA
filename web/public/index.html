@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#f5f9fa">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self'; img-src 'self' blob:; media-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'">
+  <meta name="description" content="本地加密保存两步验证账户，支持离线 TOTP、HOTP 和跨设备加密备份。">
+  <meta name="apple-mobile-web-app-title" content="2FA">
+  <title>2FA Authenticator · 离线验证器</title>
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="apple-touch-icon" href="./apple-touch-icon.png">
+  <link rel="icon" href="./mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="./style.css">
+  <script type="module" src="./app.js"></script>
+</head>
+<body>
+  <header>
+    <div class="bar">
+      <div class="wordmark"><img src="./mark.svg" width="38" height="38" alt="">2FA <span>Authenticator</span></div>
+      <div class="row tools">
+        <span id="network" role="status">正在准备离线使用</span>
+        <button id="install" class="outline" type="button"><i data-i="Download"></i>安装应用</button>
+        <button id="lock" class="outline" type="button" hidden><i data-i="LockKeyhole"></i>锁定</button>
+      </div>
+    </div>
+  </header>
+  <aside id="update" hidden><span>发现新版本</span><button class="link" id="reload">锁定并更新</button><button class="icon" id="later" aria-label="稍后更新"><i data-i="X"></i></button></aside>
+  <main>
+    <noscript>请启用 JavaScript 后使用本地验证器。</noscript>
+    <section id="gate">
+      <div class="hero">
+        <img src="./shield.svg" width="488" height="352" alt="">
+        <h2>离线生成验证码</h2>
+        <p>密钥加密保存在本机，断网也能使用。</p>
+      </div>
+      <div class="panel auth">
+        <div id="starting" role="status">正在读取本机保险库…</div>
+        <form id="login" hidden>
+          <h1 id="gate-title"></h1>
+          <p class="intro" id="intro"></p>
+          <div id="passwords"></div>
+          <p role="alert" class="error"></p>
+          <button type="submit" class="primary wide"><span id="submit-text"></span><i data-i="ArrowRight"></i></button>
+          <div id="restore-section">
+            <div class="divider">或</div>
+            <button type="button" class="wide outline" id="restore"><i data-i="FileKey"></i>从加密备份恢复</button>
+          </div>
+          <button id="forgot" type="button" class="link wide" hidden>忘记主密码？</button>
+        </form>
+      </div>
+    </section>
+    <section id="vault" hidden>
+      <div class="vault-title">
+        <h1>我的验证码 <span id="total"></span></h1>
+        <div class="row">
+          <button class="outline" id="backup"><i data-i="Archive"></i>备份与恢复</button>
+          <button class="primary" id="add"><i data-i="Plus"></i>添加账户</button>
+        </div>
+      </div>
+      <div class="row filters">
+        <label class="search"><i data-i="Search"></i><input id="search" type="search" aria-label="搜索账户" placeholder="搜索服务或账户" autocomplete="off"></label>
+        <select id="group" aria-label="筛选分组"><option value="">全部分组</option></select>
+      </div>
+      <div id="accounts"></div>
+      <div id="empty" class="panel">
+        <i data-i="ScanLine"></i>
+        <h2>还没有验证账户</h2>
+        <p>扫描网站的两步验证二维码，或从加密备份恢复。</p>
+        <button class="primary" id="first"><i data-i="Plus"></i>添加第一个账户</button>
+      </div>
+      <p class="hint" id="timer-hint">点击验证码复制 · 闲置 5 分钟后自动锁定</p>
+    </section>
+  </main>
+  <footer>
+    <div class="row"><button id="about" class="link"><img src="./brand.png" alt="" width="25" height="25">溯算编程</button><span class="pipe"></span><span>2FA Authenticator</span></div>
+    <div class="row">
+      <button id="help" class="link"><i data-i="CircleHelp"></i>使用帮助</button>
+      <a href="https://github.com/susbc/2FA" target="_blank" rel="noopener noreferrer">GitHub <i data-i="ArrowUpRight"></i></a>
+    </div>
+  </footer>
+  <dialog id="dialog" aria-labelledby="dialog-title">
+    <div class="dialog-head"><h2 id="dialog-title"></h2><button class="icon" id="close" aria-label="关闭"><i data-i="X"></i></button></div>
+    <div id="dialog-body"></div>
+  </dialog>
+  <div id="toast" role="status" hidden></div>
+  <template id="card">
+    <article class="panel account">
+      <div class="row">
+        <span class="initial"></span>
+        <div class="identity"><h3></h3><p></p></div>
+        <button class="icon manage" aria-label="管理账户"><i data-i="Ellipsis"></i></button>
+      </div>
+      <div class="code-row">
+        <button class="copy" aria-label="复制验证码"><strong>··· ···</strong><i data-i="Copy"></i></button>
+        <button class="link advance">下一组 <i data-i="ChevronRight"></i></button>
+        <div class="countdown">
+          <svg viewBox="0 0 40 40" aria-hidden="true"><circle cx="20" cy="20" r="17"/><circle class="time" cx="20" cy="20" r="17" pathLength="100"/></svg>
+          <span></span>
+        </div>
+      </div>
+    </article>
+  </template>
+</body>
+</html>

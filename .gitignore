@@ -60,3 +60,8 @@ extensions/flet_qr_scanner/src/*.egg-info/
 *.mobileprovision
 *.jks
 *.keystore
+
+# PWA development
+/web/node_modules/
+/web/test-results/
+/web/playwright-report/

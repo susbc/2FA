@@ -4,12 +4,13 @@
 
 <h1 align="center">🔐 2FA Authenticator</h1>
 
-<p align="center"><strong>离线生成两步验证码，换机时用加密备份找回账户。</strong></p>
+<p align="center"><strong>离线生成两步验证码。iPhone 可直接安装网页版，无需签名或续签。</strong></p>
 
 <p align="center">
-  <a href="https://github.com/susbc/2FA/releases/latest">下载最新版</a> ·
-  <a href="#iphone-自行签名与安装">iPhone 签名教程</a> ·
-  <a href="#使用指南">使用指南</a> ·
+  <a href="https://susbc.github.io/2FA/"><strong>打开网页版</strong></a> ·
+  <a href="#免签安装-pwa">安装教程</a> ·
+  <a href="#备份与迁移">备份与迁移</a> ·
+  <a href="#原生版下载">APK / IPA</a> ·
   <a href="#本地开发">本地开发</a> ·
   <a href="https://github.com/susbc/2FA/issues">问题反馈</a>
 </p>
@@ -22,9 +23,46 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" alt="MIT License"></a>
 </p>
 
-## 📦 下载与安装
+## 免签安装 PWA
 
-**升级或换机前**，请在旧设备上选择 **Settings → Export Backup → Export Encrypted Backup**。将备份文件和密码分开保管，确认新设备能生成有效验证码后再清除旧设备。
+在浏览器普通窗口打开 [2FA Authenticator](https://susbc.github.io/2FA/)，核对地址为 `https://susbc.github.io/2FA/` 后点 **安装应用**，或按下表操作。请勿在公共设备上使用。
+
+**iPhone 请先安装，再从主屏幕图标打开并创建保险库。** Safari 标签页里的[账户数据不会自动复制到主屏幕 App](https://webkit.org/blog/14787/webkit-features-in-safari-17-2/)。如果已在 Safari 中添加账户，请先[导出加密备份](#备份与迁移)。
+
+| 设备 | 安装步骤 |
+| --- | --- |
+| [iPhone · Safari](https://support.apple.com/zh-cn/guide/iphone/iphea86e5236/ios) | 点 **共享 → 添加到主屏幕**，如有“作为网页 App 打开”选项，请开启，再点 **添加**。找不到入口时，点共享菜单底部的 **编辑操作**。 |
+| [Android · Chrome](https://support.google.com/chrome/answer/9658361?co=GENIE.Platform%3DAndroid&hl=zh-Hans) | 点右上角 **⋮ → 安装并创建快捷方式 → 安装**。部分版本显示 **添加到主屏幕**。 |
+| 电脑 · [Chrome](https://support.google.com/chrome/answer/9658361?co=GENIE.Platform%3DDesktop&hl=zh-Hans) / [Edge](https://learn.microsoft.com/zh-cn/microsoft-edge/progressive-web-apps/ux) | 点地址栏的安装图标并确认。Chrome 也可从 **⋮ → 投放、保存和分享 → 将网页安装为应用** 进入。 |
+
+1. **准备离线使用**　首次从图标打开时保持联网，等顶部显示 **离线就绪**。建议断网后重新打开一次，确认能正常使用。
+2. **创建保险库**　设置主密码，或选 **从加密备份恢复**。**忘记主密码后无法重置。**
+3. **添加账户**　选 **扫码** 使用相机或二维码图片，选 **手动输入** 填写密钥，或选 **粘贴链接** 导入 `otpauth://`。
+4. **点击验证码复制**　TOTP 按时间刷新，HOTP 点 **下一组** 才会推进计数器。迁移 HOTP 后只在一台设备上操作。
+
+闲置 5 分钟后保险库自动锁定，也可点工具栏的 **锁定**。联网时网页版会自动检查更新，看到 **发现新版本** 后点 **锁定并更新** 即可刷新。
+
+<p align="center">
+  <img src="docs/images/pwa-create.png" width="30%" alt="在手机上创建本地保险库">
+  <img src="docs/images/pwa-accounts.png" width="30%" alt="查看示例账户的验证码和倒计时">
+  <img src="docs/images/pwa-scan.png" width="30%" alt="扫描二维码或从图片添加账户">
+</p>
+<p align="center"><sub>网页版手机界面 · 创建保险库 / 示例账户 / 添加账户</sub></p>
+
+## 备份与迁移
+
+**网页版和原生版各自保存账户。** 加密的 `.bin` 备份可双向导入，包含导出时的 HOTP 计数。清除站点数据或[设备存储空间不足](https://webkit.org/blog/14403/updates-to-storage-policy/)时，网页版的本地数据可能丢失。
+
+| 版本 | 导出 | 导入 |
+| --- | --- | --- |
+| 网页版 | 备份与恢复 → 导出加密备份 | 备份与恢复 → 导入加密备份 |
+| 原生版 | Settings → Export Backup → Export Encrypted Backup | Settings → Import Backup → Import Encrypted Backup |
+
+添加账户后、升级或换机前，请设置**独立的备份密码**，把 `.bin` 文件保存到设备以外的安全位置。分开保管文件和密码，另存各网站的恢复码。用备份密码导入，确认能登录对应网站后再清除旧设备数据。**明文 JSON 和 URI 含有密钥，请勿分享。**
+
+网页版用 Argon2id 从主密码派生密钥，通过 Web Crypto 的 AES-GCM 加密后存入本机 IndexedDB。根据浏览器的[同源策略](https://developer.mozilla.org/en-US/docs/Web/Security/Defenses/Same-origin_policy#cross-origin_data_storage_access)，同一 [GitHub Pages](https://docs.github.com/en/pages/getting-started-with-github-pages/what-is-github-pages) 账户在 `https://susbc.github.io` 下的其他项目也可能访问这份加密数据。
+
+## 原生版下载
 
 | 设备 | [最新正式版](https://github.com/susbc/2FA/releases/latest) | 安装提示 |
 | --- | --- | --- |
@@ -35,13 +73,12 @@
 
 iPhone 版需使用有效的 Apple 签名证书和匹配的描述文件。Android 包使用调试证书签名。可用 [SHA256SUMS](https://github.com/susbc/2FA/releases/latest/download/SHA256SUMS) 核对下载文件。
 
-### 版本更新提示
-
-从 **v1.1.1** 起，首次创建保险库和每次成功解锁后，应用会在后台查询本项目的 [GitHub 最新正式版](https://github.com/susbc/2FA/releases/latest)。有新版本时，点 **查看更新** 打开发布页，点 **×** 关闭本次提醒。应用不会自动下载或安装。**v1.1.0 及更早版本需手动下载升级一次。**
-
-检查无需登录 GitHub，不发送保险库内容、验证码、GitHub 令牌或本地版本号。断网、请求超时或接口限流时不会弹出错误，也不影响离线生成验证码。
+从 **v1.1.1** 起，原生版在创建或解锁保险库后检查 GitHub 最新正式版。点 **查看更新** 打开发布页，点 **×** 关闭本次提醒。检查不发送账户、验证码、令牌或本地版本号，断网不影响生成验证码。旧版需手动升级。
 
 ### iPhone 自行签名与安装
+
+<details>
+<summary>展开 IPA 签名、安装、续签与常见问题（仅原生版需要）</summary>
 
 [Mac 准备](#mac-准备) · [Windows 准备](#windows-准备) · [安装 IPA](#安装-ipa) · [旧版 iOS](#旧版-ios) · [备份与续签](#备份与续签) · [常见错误](#常见错误)
 
@@ -97,29 +134,54 @@ iPhone 版需使用有效的 Apple 签名证书和匹配的描述文件。Androi
 | 提示达到 App ID 上限 | 7 天内最多注册 10 个 App ID。可在 [My Apps → View App IDs](https://faq.altstore.io/altstore-classic/app-ids) 查看到期时间，等待名额释放。 |
 | 签名已过期，应用打不开 | **先别删除验证器。** 若 AltStore 能打开，立即点 **Refresh All**。若它也已过期，先通过电脑的 **Install AltStore** 用原账户重装 AltStore，再尝试刷新。急需登录时用对应网站的恢复码。 |
 
-## 使用指南
+</details>
+
+### 原生版使用指南
 
 <p align="center">
   <img src="docs/images/home.png" width="30%" alt="首页验证码列表">
   <img src="docs/images/add-account.png" width="30%" alt="添加账户">
   <img src="docs/images/backup.png" width="30%" alt="备份与恢复">
 </p>
-<p align="center"><sub>桌面端演示数据 · 验证码列表 / 添加账户 / 备份与恢复</sub></p>
+<p align="center"><sub>原生版桌面演示 · 验证码列表 / 添加账户 / 备份与恢复</sub></p>
 
 1. **添加账户**　设置主密码后点首页 **+**，可选取二维码图片、粘贴 `otpauth://` 链接或手动输入密钥。手机端还可用相机扫码。
 2. **生成验证码**　点按即可复制。TOTP 随时间刷新，HOTP 仅在点击 **Next code** 后推进计数器。
-3. **迁移账户**　选择 **Settings → Import Backup → Import Encrypted Backup**，输入备份密码，选取 `.bin` 文件并确认。批量导入会预览并跳过重复账户，保留已有 HOTP 计数器。
+3. **[迁移账户](#备份与迁移)**　批量导入会预览并跳过重复账户，保留已有 HOTP 计数器。
 4. **连接 GitHub（可选）**　为 OAuth 应用启用 Device Flow，在 **Settings** 填写 Client ID 并点击 **Save GitHub Settings**，再到 **GitHub → Connect GitHub** 授权。恢复备份后需要重新连接。
 
-应用通过 Argon2id 从主密码派生密钥，用 Fernet 逐条加密本地 OTP 密钥。调整自动锁定和剪贴板清理时间后，点击 **Save Security Settings** 保存。**明文 JSON 和 URI 含有密钥，请勿分享。**
+原生版通过 Argon2id 从主密码派生密钥，用 Fernet 逐条加密本地 OTP 密钥。调整自动锁定和剪贴板清理时间后，点击 **Save Security Settings** 保存。
 
 ## 本地开发
 
-使用 Python 3.10+。界面基于 Flet，验证码由 PyOTP 生成，账户通过 SQLModel 存入本地 SQLite。
+克隆仓库后，分别从项目根目录运行下面的命令。
 
 ```bash
 git clone https://github.com/susbc/2FA.git
 cd 2FA
+```
+
+### 网页版
+
+使用 Node.js 22。要同时测试原生版备份互通，请先激活下方的 Python 环境，或将 `PYTHON` 指向装有原生版依赖的解释器。
+
+```bash
+cd web
+npm ci
+npm test
+npm run build
+npx playwright install chromium webkit
+npm run test:e2e
+node e2e/serve.mjs
+```
+
+在 [本机预览](http://127.0.0.1:4173/2FA/) 中检查安装与离线使用。网页版相关改动合入 `main` 后，[GitHub Actions](https://github.com/susbc/2FA/actions/workflows/pages.yml) 会运行测试，通过后仅将 `web/dist` 部署到 GitHub Pages。
+
+### 原生版
+
+使用 Python 3.10+、Flet、PyOTP 和 SQLite。
+
+```bash
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install -e ./extensions/flet_qr_scanner -e ".[dev,tools]"
@@ -133,7 +195,6 @@ python main.py
 ## 💬 联系与支持
 
 - 邮箱：[sscode@yeah.net](mailto:sscode@yeah.net)
-- 打开 **Settings → 溯算编程 → 联系作者** 查看微信二维码。
-- 在 **溯算编程 → 赞助支持** 中选择微信支付或支付宝，自愿支持项目开发。
+- 点击网页版页脚的 **溯算编程**，或打开原生版 **Settings → 溯算编程**，可查看作者微信和自愿赞助入口。
 
 欢迎提交 [Issue](https://github.com/susbc/2FA/issues) 或 Pull Request。反馈时请隐去主密码、密钥、验证码和二维码。项目采用 [MIT 许可证](LICENSE)。
