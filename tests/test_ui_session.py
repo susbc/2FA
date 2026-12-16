@@ -15,12 +15,20 @@ from flet.messaging.session import Session
 
 from src.config import Config
 from src.core.otp import OTPAccount, OTPService, OTPType
+from src.github.releases import RELEASES_URL
 from src.ui.app import TwoFAApp
 from src.ui.pages.lock import LockPage
 
 
 @pytest.fixture
-async def app():
+def release_check(monkeypatch):
+    check = AsyncMock(return_value=None)
+    monkeypatch.setattr("src.ui.app.check_for_update", check)
+    return check
+
+
+@pytest.fixture
+async def locked_app(release_check):
     # Flet snapshots controls during serialization to track mounted children.
     connection = MagicMock(spec=Connection)
     connection.loop = asyncio.get_running_loop()
@@ -29,14 +37,131 @@ async def app():
     session = Session(connection)
     msgpack.packb(session.get_page_patch(), default=encode)
     application = TwoFAApp(session.page)
+    yield application
+    application._show_lock()
+
+
+@pytest.fixture
+async def app(locked_app):
+    application = locked_app
     application._vault.create("password123")
     for name, kind in (("One", OTPType.TOTP), ("Two", OTPType.TOTP), ("Three", OTPType.HOTP)):
         application._vault.add_account(
             OTPAccount(name, "Example", name, "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP", otp_type=kind)
         )
     application._on_vault_unlocked()
-    yield application
-    application._show_lock()
+    return application
+
+
+async def _login(app, password="password123"):
+    lock = app._content.content
+    lock._password_field.value = password
+    if lock._is_creating:
+        lock._confirm_field.value = password
+    await app.page.session.dispatch_event(lock._submit_btn._i, "click", None)
+    await asyncio.sleep(0)
+
+
+async def test_update_once_on_create_and_each_successful_unlock(locked_app, release_check):
+    app = locked_app
+    release_check.assert_not_called()
+    release_check.return_value = "1.10.0"
+    await _login(app)
+    release_check.assert_awaited_once_with()
+    notice = app._update_notice
+    assert notice.visible
+    assert notice._versions.value == f"v{Config.APP_VERSION} → v1.10.0"
+    with patch.object(ft.UrlLauncher, "launch_url", new_callable=AsyncMock) as launch:
+        await app.page.session.dispatch_event(notice._view._i, "click", None)
+        launch.assert_awaited_once_with(RELEASES_URL)
+    await app.page.session.dispatch_event(notice._close._i, "click", None)
+    app._show_settings()
+    app._show_home()
+    app._on_lifecycle_change(SimpleNamespace(state=ft.AppLifecycleState.RESUME))
+    await asyncio.sleep(0)
+    assert not notice.visible
+    release_check.assert_awaited_once()
+    app._show_lock()
+    await _login(app, "wrong-password")
+    assert not app._vault.is_unlocked
+    release_check.assert_awaited_once()
+    await _login(app)
+    assert app._update_notice.visible and release_check.await_count == 2
+    app._show_lock()
+    release_check.return_value = None
+    await _login(app)
+    assert release_check.await_count == 3 and not app._update_notice.visible
+
+
+async def test_slow_update_does_not_delay_login_or_extend_session(locked_app, release_check):
+    app = locked_app
+    ready = asyncio.Event()
+
+    async def delayed():
+        await ready.wait()
+        return "2.0.0"
+
+    release_check.side_effect = delayed
+    await asyncio.wait_for(_login(app), timeout=3)
+    assert app._vault.is_unlocked and app._content.content is app._home_page
+    assert not app._update_notice.visible
+    app._show_settings()
+    app._last_activity -= Config.AUTO_LOCK_SECONDS + 1
+    task = app._update_task
+    ready.set()
+    await task
+    assert isinstance(app._content.content, LockPage)
+    assert not app._update_notice.visible and app._update_task is None
+
+
+@pytest.mark.parametrize("close", [False, True])
+async def test_late_release_cannot_cross_sessions(locked_app, release_check, close):
+    app = locked_app
+    cancelled = asyncio.Event()
+
+    async def slow():
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            cancelled.set()
+            return "9.9.9"
+
+    release_check.side_effect = slow
+    await _login(app)
+    task = app._update_task
+    if close:
+        app._on_close(None)
+    else:
+        app._show_lock()
+        release_check.side_effect = None
+        await _login(app)
+    await asyncio.wait_for(task, timeout=1)
+    assert cancelled.is_set()
+    assert app._update_task is None and not app._update_notice.visible
+
+
+async def test_notice_actions_cannot_run_after_lock(locked_app, release_check):
+    app = locked_app
+    release_check.return_value = "2.0.0"
+    await _login(app)
+    old_notice = app._update_notice
+    app._show_lock()
+    await _login(app)
+    with patch.object(ft.UrlLauncher, "launch_url", new_callable=AsyncMock) as launch:
+        await old_notice._open_release(None)
+        old_notice._dismiss(None)
+        launch.assert_not_awaited()
+    assert app._update_notice.visible
+
+
+async def test_failed_browser_launch_shows_manual_release_link(locked_app, release_check):
+    app = locked_app
+    release_check.return_value = "2.0.0"
+    await _login(app)
+    with patch.object(ft.UrlLauncher, "launch_url", side_effect=OSError("no browser")):
+        await app._update_notice._open_release(None)
+    assert RELEASES_URL in app.page._dialogs.controls[-1].content.value
+    assert app._update_notice.visible
 
 
 async def test_home_fab_floats_above_native_navigation_and_both_hide_on_lock(app):

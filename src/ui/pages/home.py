@@ -61,6 +61,8 @@ class HomePage(ft.Column):
         # Account list
         self._account_list = ft.ListView(
             spacing=10,
+            # Let the final code and timer scroll clear of the floating add button.
+            padding=padding_only(bottom=80),
             expand=True,
             auto_scroll=False,
         )
