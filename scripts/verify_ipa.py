@@ -7,8 +7,22 @@ import sys
 import zipfile
 from pathlib import Path
 
+if sys.version_info >= (3, 11):
+    import tomllib
+else:
+    import tomli as tomllib
+
 ROOT = Path(__file__).resolve().parents[1]
 APP = "Payload/Runner.app/"
+RUNTIME = APP + "Frameworks/serious_python_darwin.framework/python.bundle/"
+
+
+def check_executable(package: zipfile.ZipFile, path: str) -> None:
+    # Flutter strips simulator slices when archiving for a physical device.
+    with package.open(APP + path) as binary:
+        header = binary.read(32)
+    if len(header) != 32 or header[:8] != bytes.fromhex("cffaedfe 0c000001"):
+        raise ValueError(f"Expected an arm64 Mach-O binary at {path}")
 
 
 def verify(ipa: Path) -> None:
@@ -23,21 +37,35 @@ def verify(ipa: Path) -> None:
             raise ValueError("A physical iPhone build is required")
         if info["CFBundleIdentifier"] != "com.rgj.two-fa-authenticator":
             raise ValueError("Unexpected bundle identifier")
+        config = tomllib.loads((ROOT / "pyproject.toml").read_text("utf-8"))
+        if (
+            info["CFBundleShortVersionString"] != config["project"]["version"]
+            or info["CFBundleVersion"] != str(config["tool"]["flet"]["build_number"])
+            or info["MinimumOSVersion"] != "15.5"
+        ):
+            raise ValueError("Unexpected app version, build number or iOS deployment target")
         if not info.get("NSCameraUsageDescription") or not info.get(
             "NSPhotoLibraryUsageDescription"
         ):
             raise ValueError("Missing QR capture permissions")
         if APP + "embedded.mobileprovision" in package.namelist():
             raise ValueError("Unsigned packages must not include a provisioning profile")
-        for path in (info["CFBundleExecutable"], "Frameworks/Flutter.framework/Flutter"):
-            if not package.getinfo(APP + path).file_size:
-                raise ValueError(f"Missing executable {path}")
-        files = package.namelist()
-        if not any("/python.bundle/stdlib/" in f for f in files):
+        check_executable(package, info["CFBundleExecutable"])
+        for framework in ("App", "Flutter", "serious_python_darwin"):
+            check_executable(package, f"Frameworks/{framework}.framework/{framework}")
+        files = [entry.filename for entry in package.infolist() if entry.file_size]
+        if not any(f.startswith(RUNTIME + "stdlib/") for f in files):
             raise ValueError("Missing Python runtime")
         for module in ("flet", "pyotp", "sqlmodel", "cryptography", "pyzbar", "flet_qr_scanner"):
-            if not any(f"/site-packages/{module}/" in f for f in files):
+            if not any(f.startswith(RUNTIME + f"site-packages/{module}/") for f in files):
                 raise ValueError(f"Missing Python package {module}")
+        links = [
+            f for f in files if f.startswith(RUNTIME + "site-packages/") and f.endswith(".fwork")
+        ]
+        if not links:
+            raise ValueError("Missing Python native modules")
+        for link in links:
+            check_executable(package, package.read(link).decode().strip())
 
         archive = APP + "Frameworks/App.framework/flutter_assets/app/app.zip"
         payload = package.read(archive)

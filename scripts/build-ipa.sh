@@ -19,13 +19,14 @@ sed -i '' "s/IPHONEOS_DEPLOYMENT_TARGET = 13.0;/IPHONEOS_DEPLOYMENT_TARGET = 15.
 grep -q "platform :ios, '15.5'" "$ios/Podfile"
 grep -q 'IPHONEOS_DEPLOYMENT_TARGET = 15.5;' "$ios/Runner.xcodeproj/project.pbxproj"
 
-flet build ipa --template "$work/build" --no-rich-output --skip-flutter-doctor -v
+# Make the Xcode product name predictable without changing the bundle ID.
+flet build ipa --artifact Runner --template "$work/build" --no-rich-output --skip-flutter-doctor -v
 
 # Flutter's --no-codesign flow produces an archive without an exported IPA.
 app=build/flutter/build/ios/archive/Runner.xcarchive/Products/Applications/Runner.app
 test -d "$app"
 test "$(/usr/libexec/PlistBuddy -c 'Print :DTPlatformName' "$app/Info.plist")" = iphoneos
-xcrun lipo -verify_arch arm64 "$app/Runner"
+xcrun lipo "$app/Runner" -verify_arch arm64
 mkdir -p "$work/Payload" build/ipa
 ditto --norsrc "$app" "$work/Payload/Runner.app"
 ditto -c -k --norsrc --keepParent "$work/Payload" "$work/unsigned.ipa"
