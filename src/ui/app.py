@@ -13,6 +13,8 @@ import flet as ft
 
 from src.config import Config
 from src.core.vault import Vault
+from src.github.releases import check_for_update
+from src.ui.components.update_notice import UpdateNotice
 from src.ui.flet_compat import set_window_size
 from src.ui.pages.add_account import AddAccountPage
 from src.ui.pages.backup import BackupPage
@@ -48,6 +50,8 @@ class TwoFAApp:
         self._last_activity = time.monotonic()
         self._last_activity_wall = time.time()
         self._auto_lock_task: asyncio.Task | None = None
+        self._update_task: asyncio.Task | None = None
+        self._update_notice: UpdateNotice | None = None
         self._previous_keyboard_handler = page.on_keyboard_event
         page.on_keyboard_event = self._on_keyboard_event
         page.on_app_lifecycle_state_change = self._on_lifecycle_change
@@ -114,6 +118,12 @@ class TwoFAApp:
 
     def _clear_session(self) -> None:
         self._stop_auto_lock()
+        if self._update_task:
+            if self._update_task is not asyncio.current_task():
+                self._update_task.cancel()
+            self._update_task = None
+        if self._update_notice:
+            self._update_notice.visible = False
         if self._vault.is_unlocked:
             self._vault.lock()
         self._home_page = None
@@ -150,11 +160,12 @@ class TwoFAApp:
         )
 
         self._content.content = lock_page
+        self._update_notice = UpdateNotice(self.page, self._record_activity)
         self.page.controls.clear()
         self.page.add(
             ft.SafeArea(
                 content=ft.GestureDetector(
-                    content=self._content,
+                    content=ft.Column([self._update_notice, self._content], spacing=0, expand=True),
                     on_tap_down=self._on_pointer_activity,
                     on_scroll=self._on_pointer_activity,
                     exclude_from_semantics=True,
@@ -166,11 +177,27 @@ class TwoFAApp:
         self.page.update()
 
     def _on_vault_unlocked(self) -> None:
-        if not self._vault.is_unlocked:
+        if not self._vault.is_unlocked or not isinstance(self._content.content, LockPage):
             return
         self.page.navigation_bar = self._nav_bar
         self._reset_auto_lock()
         self._show_home()
+        self._update_task = asyncio.create_task(self._check_release(self._vault.session_id))
+
+    async def _check_release(self, session_id: int) -> None:
+        try:
+            version = await check_for_update()
+            if (
+                version
+                and self._update_task is asyncio.current_task()
+                and self._vault.session_id == session_id
+                and not self._lock_if_expired()
+                and self._update_notice is not None
+            ):
+                self._update_notice.show_version(version)
+        finally:
+            if self._update_task is asyncio.current_task():
+                self._update_task = None
 
     def _show_home(self) -> None:
         if not self._record_activity():

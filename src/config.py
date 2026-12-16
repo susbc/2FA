@@ -15,7 +15,7 @@ class Config:
 
     # App info
     APP_NAME = "2FA Authenticator"
-    APP_VERSION = "1.1.0"
+    APP_VERSION = "1.1.1"
 
     @staticmethod
     def get_assets_dir() -> Path:
