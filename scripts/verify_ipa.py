@@ -3,6 +3,7 @@
 import hashlib
 import io
 import plistlib
+import struct
 import sys
 import zipfile
 from pathlib import Path
@@ -18,11 +19,28 @@ RUNTIME = APP + "Frameworks/serious_python_darwin.framework/python.bundle/"
 
 
 def check_executable(package: zipfile.ZipFile, path: str) -> None:
-    # Flutter strips simulator slices when archiving for a physical device.
+    # Flutter uses lipo to combine App.framework even for a single device slice.
     with package.open(APP + path) as binary:
         header = binary.read(32)
-    if len(header) != 32 or header[:8] != bytes.fromhex("cffaedfe 0c000001"):
-        raise ValueError(f"Expected an arm64 Mach-O binary at {path}")
+        if header[:4] == bytes.fromhex("cafebabe"):
+            count = int.from_bytes(header[4:8], "big")
+            binary.seek(8)
+            header = b""
+            for _ in range(min(count, 32)):
+                entry = binary.read(20)
+                if len(entry) < 20:
+                    break
+                cpu, _, offset, size, _ = struct.unpack(">5I", entry)
+                if (
+                    cpu == 0x0100000C
+                    and size >= 32
+                    and offset + size <= package.getinfo(APP + path).file_size
+                ):
+                    binary.seek(offset)
+                    header = binary.read(32)
+                    break
+        if len(header) != 32 or header[:8] != bytes.fromhex("cffaedfe 0c000001"):
+            raise ValueError(f"Expected an arm64 Mach-O binary at {path}")
 
 
 def verify(ipa: Path) -> None:

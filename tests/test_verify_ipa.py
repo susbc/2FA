@@ -3,6 +3,7 @@
 import hashlib
 import io
 import plistlib
+import struct
 import zipfile
 
 import pytest
@@ -64,6 +65,18 @@ def package(tmp_path, monkeypatch):
 def test_valid_structure(package):
     _, validate = package
     validate()
+
+
+def test_flutter_lipo_container_requires_a_real_arm64_slice(package):
+    files, validate = package
+    path = APP + "Frameworks/App.framework/App"
+    arm = files[path]
+    index = struct.pack(">7I", 0xCAFEBABE, 1, 0x0100000C, 0, 32, len(arm), 5)
+    files[path] = index.ljust(32, b"\0") + arm
+    validate()
+    files[path] = index.ljust(32, b"\0") + bytes(len(arm))
+    with pytest.raises(ValueError, match="arm64"):
+        validate()
 
 
 @pytest.mark.parametrize(

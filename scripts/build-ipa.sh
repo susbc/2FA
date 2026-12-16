@@ -27,8 +27,18 @@ app=build/flutter/build/ios/archive/Runner.xcarchive/Products/Applications/Runne
 test -d "$app"
 test "$(/usr/libexec/PlistBuddy -c 'Print :DTPlatformName' "$app/Info.plist")" = iphoneos
 xcrun lipo "$app/Runner" -verify_arch arm64
+for name in App Flutter serious_python_darwin; do
+  binary="$app/Frameworks/$name.framework/$name"
+  xcrun lipo -info "$binary"
+  xcrun lipo "$binary" -verify_arch arm64
+done
 mkdir -p "$work/Payload" build/ipa
 ditto --norsrc "$app" "$work/Payload/Runner.app"
 ditto -c -k --norsrc --keepParent "$work/Payload" "$work/unsigned.ipa"
-python scripts/verify_ipa.py "$work/unsigned.ipa"
+if ! python scripts/verify_ipa.py "$work/unsigned.ipa"; then
+  if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
+    mv "$work/unsigned.ipa" build/ipa/validation-failure.zip
+  fi
+  exit 1
+fi
 mv "$work/unsigned.ipa" build/ipa/two-fa-authenticator-ios-unsigned.ipa
