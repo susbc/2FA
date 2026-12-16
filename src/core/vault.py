@@ -1,21 +1,17 @@
-"""Encrypted vault for managing OTP accounts.
-
-Provides a secure storage layer that encrypts all sensitive data
-(secrets, tokens) using a master password-derived key.
-
-Reference: Aegis Authenticator's vault architecture.
-"""
+"""Encrypted SQLite vault for OTP accounts and GitHub credentials."""
 
 from __future__ import annotations
 
 import json
-import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from threading import RLock
 
-from cryptography.fernet import Fernet
-from sqlmodel import select
+from cryptography.fernet import Fernet, InvalidToken
+from sqlalchemy.orm import defer
+from sqlmodel import Session, select
 
 from src.core.crypto import (
     KeyDerivationParams,
@@ -26,8 +22,11 @@ from src.core.crypto import (
     generate_verification_token,
     verify_master_key,
 )
-from src.core.otp import OTPAccount, OTPType, Algorithm
+from src.core.otp import Algorithm, OTPAccount, OTPType, validate_account
 from src.core.uri_parser import parse_otpauth_uri, to_provisioning_uri
+from src.storage.database import init_db, transaction
+from src.storage.models import AppSecretModel, OTPAccountModel, VaultMeta
+from src.utils.export_import import export_json, import_json
 
 
 class VaultError(Exception):
@@ -39,58 +38,77 @@ class VaultLockedError(VaultError):
 
 
 class VaultUnlockError(VaultError):
-    """Raised when unlock fails (wrong password)."""
+    """Raised when the supplied password is incorrect."""
+
+
+def validate_master_password(password: str) -> None:
+    """Apply the same policy to new vaults and password changes."""
+    if not isinstance(password, str) or len(password) < 8 or not password.strip():
+        raise VaultError("Password must be at least 8 characters and cannot be blank.")
+
+
+def _verified_key(password: str, meta: VaultMeta) -> Fernet:
+    params = KeyDerivationParams.from_dict(json.loads(meta.hash_params))
+    candidate = create_fernet(derive_key(password, params))
+    if not verify_master_key(candidate, meta.verification_token):
+        raise VaultUnlockError("Incorrect password.")
+    return candidate
+
+
+def _account_fields(account: OTPAccount, fernet: Fernet) -> dict:
+    """Serialize the account without writing plaintext credentials."""
+    validate_account(account)
+    fields = account.to_dict()
+    fields["secret_encrypted"] = encrypt(fernet, account.secret)
+    fields["github_token_encrypted"] = (
+        encrypt(fernet, account.github_token) if account.github_token else None
+    )
+    return fields
+
+
+def _identity(account: OTPAccount) -> tuple:
+    """Ignore mutable labels like group and never rewind a stored HOTP counter."""
+    return (
+        account.issuer.strip().casefold(),
+        account.name.strip().casefold(),
+        account.secret,
+        account.otp_type,
+        account.algorithm,
+        account.digits,
+        account.period if account.otp_type == OTPType.TOTP else None,
+    )
 
 
 class Vault:
-    """Encrypted vault for OTP accounts.
-
-    Architecture:
-    - Master key derived from user password via Argon2id
-    - Each account's secret encrypted independently with Fernet
-    - Verification token to validate password on unlock
-
-    Usage:
-        vault = Vault(db_path)
-        vault.create("my_password")       # First time
-        vault.unlock("my_password")       # Subsequent sessions
-        vault.add_account(account)         # Add OTP account
-        accounts = vault.get_all_accounts()
-        vault.lock()                       # Clear key from memory
-    """
+    """Keep a single unlocked session and serialize key changes with database use."""
 
     def __init__(self, db_path: Path):
-        """Initialize vault with a database path.
-
-        Args:
-            db_path: Path to the SQLite database file.
-        """
         self._db_path = db_path
-        self._fernet: Optional[Fernet] = None
-        self._params: Optional[KeyDerivationParams] = None
-
-        # Ensure database tables exist
-        from src.storage.database import init_db
+        self._fernet: Fernet | None = None
+        self._mutex = RLock()
+        self._session_id = 0
         init_db(db_path)
 
     @property
     def is_unlocked(self) -> bool:
-        """Check if the vault is currently unlocked."""
-        return self._fernet is not None
+        with self._mutex:
+            return self._fernet is not None
+
+    @property
+    def session_id(self) -> int:
+        """Generation for discarding asynchronous results after session changes."""
+        with self._mutex:
+            return self._session_id
 
     def _ensure_unlocked(self) -> Fernet:
-        """Ensure vault is unlocked and return the Fernet instance."""
-        if not self.is_unlocked:
+        if self._fernet is None:
             raise VaultLockedError("Vault is locked. Call unlock() first.")
         return self._fernet
 
-    def _load_meta(self) -> Optional[dict]:
-        """Load vault metadata from the database."""
-        from src.storage.database import get_session
-        from src.storage.models import VaultMeta
-
-        with get_session(self._db_path) as session:
-            meta = session.exec(select(VaultMeta)).first()
+    def _load_meta(self) -> dict | None:
+        """Read vault configuration for the lock screen."""
+        with transaction(self._db_path) as session:
+            meta = session.get(VaultMeta, 1)
             if meta is None:
                 return None
             return {
@@ -99,428 +117,277 @@ class Vault:
                 "version": meta.version,
             }
 
-    def _save_meta(self, params: KeyDerivationParams, token: bytes) -> None:
-        """Save vault metadata to the database."""
-        from src.storage.database import get_session
-        from src.storage.models import VaultMeta
-
-        with get_session(self._db_path) as session:
-            existing = session.exec(select(VaultMeta)).first()
-            if existing:
-                existing.salt = params.salt
-                existing.hash_params = json.dumps(params.to_dict())
-                existing.verification_token = token
-            else:
-                meta = VaultMeta(
-                    salt=params.salt,
-                    hash_params=json.dumps(params.to_dict()),
-                    verification_token=token,
-                    version=1,
-                )
-                session.add(meta)
-            session.commit()
+    @contextmanager
+    def _session(self, *, write: bool = False) -> Iterator[tuple[Session, Fernet]]:
+        """Check the active key within the transaction, including across processes."""
+        with self._mutex:
+            fernet = self._ensure_unlocked()
+            with transaction(self._db_path, write=write) as session:
+                meta = session.get(VaultMeta, 1)
+                if meta is None or not verify_master_key(fernet, meta.verification_token):
+                    self.lock()
+                    raise VaultLockedError("Vault changed. Unlock the vault again.")
+                yield session, fernet
 
     def create(self, password: str) -> None:
-        """Create a new vault with the given master password.
-
-        Args:
-            password: The master password to protect the vault.
-
-        Raises:
-            VaultError: If the vault already exists.
-        """
-        if self._load_meta() is not None:
-            raise VaultError("Vault already exists. Use unlock() instead.")
-
-        # Derive key from password
-        self._params = KeyDerivationParams.generate()
-        key = derive_key(password, self._params)
-        self._fernet = create_fernet(key)
-
-        # Generate and store verification token
-        token = generate_verification_token(self._fernet)
-        self._save_meta(self._params, token)
+        """Publish a new key only after its verification metadata commits."""
+        validate_master_password(password)
+        with self._mutex:
+            with transaction(self._db_path, write=True) as session:
+                if session.get(VaultMeta, 1) is not None:
+                    raise VaultError("Vault already exists. Use unlock() instead.")
+                params = KeyDerivationParams.generate()
+                fernet = create_fernet(derive_key(password, params))
+                session.add(
+                    VaultMeta(
+                        salt=params.salt,
+                        hash_params=json.dumps(params.to_dict()),
+                        verification_token=generate_verification_token(fernet),
+                    )
+                )
+            self._fernet = fernet
+            self._session_id += 1
 
     def unlock(self, password: str) -> bool:
-        """Unlock the vault with the master password.
-
-        Args:
-            password: The master password.
-
-        Returns:
-            True if unlock succeeded.
-
-        Raises:
-            VaultUnlockError: If the password is incorrect.
-        """
-        meta = self._load_meta()
-        if meta is None:
-            raise VaultError("Vault does not exist. Call create() first.")
-
-        # Reconstruct key derivation params
-        # hash_params dict already contains salt (as base64 string),
-        # so use from_dict which handles the full reconstruction
-        self._params = KeyDerivationParams.from_dict(meta["hash_params"])
-
-        # Derive key and verify
-        key = derive_key(password, self._params)
-        self._fernet = create_fernet(key)
-
-        if not verify_master_key(self._fernet, meta["verification_token"]):
-            self._fernet = None
-            raise VaultUnlockError("Incorrect password.")
-
-        return True
+        """Verify before installing a key, including for legacy vault passwords."""
+        with self._mutex:
+            with transaction(self._db_path) as session:
+                meta = session.get(VaultMeta, 1)
+                if meta is None:
+                    raise VaultError("Vault does not exist. Call create() first.")
+                candidate = _verified_key(password, meta)
+            self._fernet = candidate
+            self._session_id += 1
+            return True
 
     def lock(self) -> None:
-        """Lock the vault, clearing the master key from memory."""
-        self._fernet = None
-        self._params = None
+        """Drop the key and invalidate any pending work for the old session."""
+        with self._mutex:
+            self._fernet = None
+            self._session_id += 1
 
     def change_password(self, old_password: str, new_password: str) -> None:
-        """Change the vault master password.
+        """Re-encrypt all secrets and replace the verification token atomically."""
+        with self._mutex:
+            with self._session(write=True) as (session, current):
+                validate_master_password(new_password)
+                meta = session.get(VaultMeta, 1)
+                _verified_key(old_password, meta)
+                params = KeyDerivationParams.generate()
+                replacement = create_fernet(derive_key(new_password, params))
 
-        Args:
-            old_password: Current password.
-            new_password: New password to set.
-        """
-        fernet = self._ensure_unlocked()
+                def reencrypt(value: bytes) -> bytes:
+                    return replacement.encrypt(current.decrypt(value))
 
-        # Re-derive with new password
-        new_params = KeyDerivationParams.generate()
-        new_key = derive_key(new_password, new_params)
-        new_fernet = create_fernet(new_key)
+                for account in session.exec(select(OTPAccountModel)):
+                    account.secret_encrypted = reencrypt(account.secret_encrypted)
+                    if account.github_token_encrypted is not None:
+                        account.github_token_encrypted = reencrypt(account.github_token_encrypted)
+                session.flush()
+                for secret in session.exec(select(AppSecretModel)):
+                    secret.value_encrypted = reencrypt(secret.value_encrypted)
+                    secret.updated_at = datetime.now(timezone.utc)
+                session.flush()
+                meta.salt = params.salt
+                meta.hash_params = json.dumps(params.to_dict())
+                meta.verification_token = generate_verification_token(replacement)
 
-        # Re-encrypt all account secrets
-        accounts = self._get_all_encrypted()
-        for acc_data in accounts:
-            old_secret = decrypt(fernet, acc_data["secret_encrypted"])
-            acc_data["secret_encrypted"] = encrypt(new_fernet, old_secret)
-
-            if acc_data.get("github_token_encrypted"):
-                old_token = decrypt(fernet, acc_data["github_token_encrypted"])
-                acc_data["github_token_encrypted"] = encrypt(new_fernet, old_token)
-
-        app_secrets = self._get_all_app_secrets_encrypted()
-        for secret_data in app_secrets:
-            old_value = decrypt(fernet, secret_data["value_encrypted"])
-            secret_data["value_encrypted"] = encrypt(new_fernet, old_value)
-
-        # Save with new key
-        self._save_all_encrypted(accounts, new_fernet)
-        self._save_all_app_secrets_encrypted(app_secrets)
-        token = generate_verification_token(new_fernet)
-        self._save_meta(new_params, token)
-
-        self._fernet = new_fernet
-        self._params = new_params
+            # Keep lock() and other operations out of the commit/key-swap gap.
+            self._fernet = replacement
+            self._session_id += 1
 
     def add_account(self, account: OTPAccount) -> str:
-        """Add an account to the vault.
-
-        Args:
-            account: The OTPAccount to add (secret in plaintext).
-
-        Returns:
-            The account ID.
-        """
-        fernet = self._ensure_unlocked()
-
-        from src.storage.database import get_session
-        from src.storage.models import OTPAccountModel
-
-        encrypted_secret = encrypt(fernet, account.secret)
-        encrypted_token = (
-            encrypt(fernet, account.github_token) if account.github_token else None
-        )
-
-        with get_session(self._db_path) as session:
-            model = OTPAccountModel(
-                id=account.id,
-                issuer=account.issuer,
-                name=account.name,
-                secret_encrypted=encrypted_secret,
-                otp_type=account.otp_type.value,
-                algorithm=account.algorithm.value,
-                digits=account.digits,
-                period=account.period,
-                counter=account.counter,
-                icon=account.icon,
-                group=account.group,
-                is_github=account.is_github,
-                github_token_encrypted=encrypted_token,
-                notes=account.notes,
-            )
-            session.add(model)
-            session.commit()
-
+        """Validate and encrypt a single account before storing it."""
+        with self._session(write=True) as (session, fernet):
+            session.add(OTPAccountModel(**_account_fields(account, fernet)))
         return account.id
 
-    def get_account(self, account_id: str) -> Optional[OTPAccount]:
-        """Get a single account by ID.
-
-        Args:
-            account_id: The account UUID.
-
-        Returns:
-            OTPAccount with decrypted secret, or None if not found.
-        """
-        fernet = self._ensure_unlocked()
-
-        from src.storage.database import get_session
-        from src.storage.models import OTPAccountModel
-
-        with get_session(self._db_path) as session:
-            model = session.exec(
-                select(OTPAccountModel).where(OTPAccountModel.id == account_id)
-            ).first()
-            if model is None:
-                return None
-            return self._decrypt_model(model, fernet)
+    def get_account(self, account_id: str) -> OTPAccount | None:
+        with self._session() as (session, fernet):
+            model = session.get(OTPAccountModel, account_id)
+            return self._decrypt_model(model, fernet) if model else None
 
     def get_all_accounts(self) -> list[OTPAccount]:
-        """Get all accounts with decrypted secrets.
+        """Strict read for exports. Any unreadable account aborts the operation."""
+        with self._session() as (session, fernet):
+            return [
+                self._decrypt_model(model, fernet)
+                for model in session.exec(select(OTPAccountModel))
+            ]
 
-        Returns:
-            List of all OTPAccount instances.
-        """
-        fernet = self._ensure_unlocked()
+    @classmethod
+    def _display_accounts(cls, session: Session, fernet: Fernet) -> tuple[list[OTPAccount], int]:
+        accounts = []
+        skipped = 0
+        query = select(OTPAccountModel).options(
+            defer(OTPAccountModel.github_token_encrypted),
+            defer(OTPAccountModel.created_at),
+            defer(OTPAccountModel.updated_at),
+        )
+        for model in session.exec(query):
+            try:
+                accounts.append(cls._decrypt_model(model, fernet, include_token=False))
+            except (InvalidToken, ValueError, TypeError):
+                skipped += 1
+        return accounts, skipped
 
-        from src.storage.database import get_session
-        from src.storage.models import OTPAccountModel
-
-        with get_session(self._db_path) as session:
-            models = session.exec(select(OTPAccountModel)).all()
-            return [self._decrypt_model(m, fernet) for m in models]
+    def get_display_accounts(self) -> tuple[list[OTPAccount], int]:
+        """Omit OAuth tokens and count damaged records without blocking healthy ones."""
+        with self._session() as (session, fernet):
+            return self._display_accounts(session, fernet)
 
     def update_account(self, account: OTPAccount) -> None:
-        """Update an existing account.
-
-        Args:
-            account: The OTPAccount with updated fields.
-        """
-        fernet = self._ensure_unlocked()
-
-        from src.storage.database import get_session
-        from src.storage.models import OTPAccountModel
-
-        encrypted_secret = encrypt(fernet, account.secret)
-        encrypted_token = (
-            encrypt(fernet, account.github_token) if account.github_token else None
-        )
-
-        with get_session(self._db_path) as session:
-            model = session.exec(
-                select(OTPAccountModel).where(OTPAccountModel.id == account.id)
-            ).first()
+        with self._session(write=True) as (session, fernet):
+            model = session.get(OTPAccountModel, account.id)
             if model is None:
                 raise VaultError(f"Account not found: {account.id}")
+            fields = _account_fields(account, fernet)
+            if (
+                model.otp_type == OTPType.HOTP.value
+                and account.otp_type == OTPType.HOTP
+                and account.counter < model.counter
+            ):
+                raise VaultError("HOTP counter has advanced. Reload the account.")
+            if account.github_token is None:
+                # A display copy deliberately omits this credential.
+                fields.pop("github_token_encrypted")
+            for field, value in fields.items():
+                setattr(model, field, value)
+            model.updated_at = datetime.now(timezone.utc)
 
-            model.issuer = account.issuer
-            model.name = account.name
-            model.secret_encrypted = encrypted_secret
-            model.otp_type = account.otp_type.value
-            model.algorithm = account.algorithm.value
-            model.digits = account.digits
-            model.period = account.period
-            model.counter = account.counter
-            model.icon = account.icon
-            model.group = account.group
-            model.is_github = account.is_github
-            model.github_token_encrypted = encrypted_token
-            model.notes = account.notes
-            session.commit()
+    def advance_hotp(self, account_id: str, expected_counter: int) -> int:
+        """Advance once if the displayed counter is still current."""
+        with self._session(write=True) as (session, _):
+            model = session.get(OTPAccountModel, account_id)
+            if model is None or model.otp_type != OTPType.HOTP.value:
+                raise VaultError("HOTP account not found.")
+            if type(expected_counter) is not int or model.counter != expected_counter:
+                raise VaultError("HOTP counter has changed. Reload the account.")
+            if not 0 <= expected_counter < 2**63 - 1:
+                raise VaultError("HOTP counter is out of range.")
+            model.counter = expected_counter + 1
+            model.updated_at = datetime.now(timezone.utc)
+            return model.counter
 
     def delete_account(self, account_id: str) -> bool:
-        """Delete an account by ID.
-
-        Args:
-            account_id: The account UUID.
-
-        Returns:
-            True if the account was deleted.
-        """
-        self._ensure_unlocked()
-
-        from src.storage.database import get_session
-        from src.storage.models import OTPAccountModel
-
-        with get_session(self._db_path) as session:
-            model = session.exec(
-                select(OTPAccountModel).where(OTPAccountModel.id == account_id)
-            ).first()
+        with self._session(write=True) as (session, _):
+            model = session.get(OTPAccountModel, account_id)
             if model is None:
                 return False
             session.delete(model)
-            session.commit()
             return True
 
     def import_from_uri(self, uri: str) -> OTPAccount:
-        """Import an account from an otpauth:// URI.
-
-        Args:
-            uri: The otpauth:// URI string.
-
-        Returns:
-            The imported OTPAccount.
-        """
         account = parse_otpauth_uri(uri)
         self.add_account(account)
         return account
 
     def export_uri_list(self) -> list[str]:
-        """Export all accounts as otpauth:// URIs.
-
-        Returns:
-            List of otpauth:// URI strings.
-        """
-        accounts = self.get_all_accounts()
-        return [to_provisioning_uri(acc) for acc in accounts]
+        return [to_provisioning_uri(acc) for acc in self.get_all_accounts()]
 
     def export_encrypted_backup(self, backup_password: str) -> bytes:
-        """Export the vault as an encrypted backup.
-
-        Args:
-            backup_password: Password to encrypt the backup (separate from master).
-
-        Returns:
-            Encrypted backup data.
-        """
-        accounts = self.get_all_accounts()
-        backup_data = []
-        for acc in accounts:
-            backup_data.append({
-                "issuer": acc.issuer,
-                "name": acc.name,
-                "secret": acc.secret,
-                "otp_type": acc.otp_type.value,
-                "algorithm": acc.algorithm.value,
-                "digits": acc.digits,
-                "period": acc.period,
-                "counter": acc.counter,
-                "group": acc.group,
-                "is_github": acc.is_github,
-                "notes": acc.notes,
-            })
-
-        # Encrypt backup with a separate key
+        """Encrypt account JSON with an independent password and a fresh salt."""
+        if not backup_password:
+            raise VaultError("Backup password is required.")
+        plaintext = export_json(self.get_all_accounts()).encode("utf-8")
         params = KeyDerivationParams.generate()
-        key = derive_key(backup_password, params)
-        fernet = create_fernet(key)
-
-        plaintext = json.dumps(backup_data).encode("utf-8")
-        encrypted = fernet.encrypt(plaintext)
-
-        # Prepend params for later decryption
+        fernet = create_fernet(derive_key(backup_password, params))
         header = json.dumps(params.to_dict()).encode("utf-8")
-        header_len = len(header).to_bytes(4, "big")
-        return header_len + header + encrypted
+        return len(header).to_bytes(4, "big") + header + fernet.encrypt(plaintext)
+
+    def decode_backup(self, data: bytes, backup_password: str) -> list[OTPAccount]:
+        """Read the original length-prefixed backup format without writing accounts."""
+        with self._mutex:
+            self._ensure_unlocked()
+            size = int.from_bytes(data[:4], "big")
+            if not 0 < size <= 4096 or len(data) <= size + 4:
+                raise VaultError("Invalid backup header.")
+            try:
+                header = json.loads(data[4 : 4 + size])
+                params = KeyDerivationParams.from_dict(header)
+            except (ValueError, RecursionError) as exc:
+                raise VaultError("Invalid backup header.") from exc
+            fernet = create_fernet(derive_key(backup_password, params))
+            try:
+                plaintext = fernet.decrypt(data[4 + size :]).decode("utf-8")
+            except InvalidToken as exc:
+                raise VaultError("Incorrect backup password or damaged backup.") from exc
+            return import_json(plaintext)
+
+    @classmethod
+    def _new_accounts(
+        cls, session: Session, fernet: Fernet, accounts: list[OTPAccount]
+    ) -> list[OTPAccount]:
+        for account in accounts:
+            validate_account(account)
+        existing, _ = cls._display_accounts(session, fernet)
+        seen = {_identity(account) for account in existing}
+        new = []
+        for account in accounts:
+            identity = _identity(account)
+            if identity not in seen:
+                new.append(account)
+                seen.add(identity)
+        return new
+
+    def preview_import(self, accounts: list[OTPAccount]) -> tuple[int, int]:
+        """Count new and duplicate accounts, including repeats within a batch."""
+        with self._session() as (session, fernet):
+            count = len(self._new_accounts(session, fernet, accounts))
+            return count, len(accounts) - count
+
+    def import_accounts(self, accounts: list[OTPAccount]) -> int:
+        """Recheck duplicates under the write lock, then commit the entire batch."""
+        with self._session(write=True) as (session, fernet):
+            new = self._new_accounts(session, fernet, accounts)
+            for account in new:
+                session.add(OTPAccountModel(**_account_fields(account, fernet)))
+            return len(new)
 
     def import_encrypted_backup(self, data: bytes, backup_password: str) -> int:
-        """Import accounts from an encrypted backup.
+        with self._mutex:
+            return self.import_accounts(self.decode_backup(data, backup_password))
 
-        Args:
-            data: The encrypted backup data.
-            backup_password: Password to decrypt the backup.
-
-        Returns:
-            Number of accounts imported.
-        """
-        # Parse header
-        header_len = int.from_bytes(data[:4], "big")
-        header = json.loads(data[4 : 4 + header_len])
-        encrypted = data[4 + header_len :]
-
-        params = KeyDerivationParams.from_dict(header)
-        key = derive_key(backup_password, params)
-        fernet = create_fernet(key)
-
-        plaintext = fernet.decrypt(encrypted).decode("utf-8")
-        backup_data = json.loads(plaintext)
-
-        count = 0
-        for item in backup_data:
-            account = OTPAccount(
-                id=str(uuid.uuid4()),
-                issuer=item["issuer"],
-                name=item["name"],
-                secret=item["secret"],
-                otp_type=OTPType(item["otp_type"]),
-                algorithm=Algorithm(item["algorithm"]),
-                digits=item.get("digits", 6),
-                period=item.get("period", 30),
-                counter=item.get("counter", 0),
-                group=item.get("group", "Default"),
-                is_github=item.get("is_github", False),
-                notes=item.get("notes"),
-            )
-            self.add_account(account)
-            count += 1
-
-        return count
-
-    def save_github_connection(self, login: str, token: str) -> None:
-        """Persist the GitHub OAuth connection token encrypted in the vault."""
-        fernet = self._ensure_unlocked()
-
-        from src.storage.database import get_session
-        from src.storage.models import AppSecretModel
-
-        payload = json.dumps({"login": login, "token": token})
-        encrypted = encrypt(fernet, payload)
-
-        with get_session(self._db_path) as session:
+    def save_github_connection(
+        self, login: str, token: str, *, expected_session_id: int | None = None
+    ) -> None:
+        """Persist a connection only if its login still belongs to this session."""
+        with self._session(write=True) as (session, fernet):
+            if expected_session_id is not None and expected_session_id != self._session_id:
+                raise VaultLockedError("Vault session has changed.")
+            encrypted = encrypt(fernet, json.dumps({"login": login, "token": token}))
             model = session.get(AppSecretModel, "github_connection")
             if model is None:
-                model = AppSecretModel(
-                    key="github_connection",
-                    value_encrypted=encrypted,
-                )
-                session.add(model)
+                session.add(AppSecretModel(key="github_connection", value_encrypted=encrypted))
             else:
                 model.value_encrypted = encrypted
                 model.updated_at = datetime.now(timezone.utc)
-            session.commit()
 
-    def get_github_connection(self) -> Optional[dict[str, str]]:
-        """Return the decrypted GitHub connection, if one is stored."""
-        fernet = self._ensure_unlocked()
-
-        from src.storage.database import get_session
-        from src.storage.models import AppSecretModel
-
-        with get_session(self._db_path) as session:
+    def get_github_connection(self) -> dict[str, str] | None:
+        with self._session() as (session, fernet):
             model = session.get(AppSecretModel, "github_connection")
             if model is None:
                 return None
             return json.loads(decrypt(fernet, model.value_encrypted))
 
     def clear_github_connection(self) -> None:
-        """Remove any persisted GitHub OAuth connection."""
-        self._ensure_unlocked()
-
-        from src.storage.database import get_session
-        from src.storage.models import AppSecretModel
-
-        with get_session(self._db_path) as session:
+        with self._session(write=True) as (session, _):
             model = session.get(AppSecretModel, "github_connection")
             if model is not None:
                 session.delete(model)
-                session.commit()
 
     @staticmethod
-    def _decrypt_model(model, fernet: Fernet) -> OTPAccount:
-        """Decrypt a database model into an OTPAccount."""
-        secret = decrypt(fernet, model.secret_encrypted)
+    def _decrypt_model(
+        model: OTPAccountModel, fernet: Fernet, *, include_token: bool = True
+    ) -> OTPAccount:
         github_token = None
-        if model.github_token_encrypted:
+        if include_token and model.github_token_encrypted is not None:
             github_token = decrypt(fernet, model.github_token_encrypted)
-
-        return OTPAccount(
+        account = OTPAccount(
             id=model.id,
             issuer=model.issuer,
             name=model.name,
-            secret=secret,
+            secret=decrypt(fernet, model.secret_encrypted),
             otp_type=OTPType(model.otp_type),
             algorithm=Algorithm(model.algorithm),
             digits=model.digits,
@@ -532,62 +399,5 @@ class Vault:
             github_token=github_token,
             notes=model.notes,
         )
-
-    def _get_all_encrypted(self) -> list[dict]:
-        """Get all accounts as raw encrypted dicts."""
-        from src.storage.database import get_session
-        from src.storage.models import OTPAccountModel
-
-        with get_session(self._db_path) as session:
-            models = session.exec(select(OTPAccountModel)).all()
-            return [
-                {
-                    "id": m.id,
-                    "secret_encrypted": m.secret_encrypted,
-                    "github_token_encrypted": m.github_token_encrypted,
-                }
-                for m in models
-            ]
-
-    def _save_all_encrypted(self, accounts: list[dict], fernet: Fernet) -> None:
-        """Save re-encrypted account data."""
-        from src.storage.database import get_session
-        from src.storage.models import OTPAccountModel
-
-        with get_session(self._db_path) as session:
-            for acc in accounts:
-                model = session.exec(
-                    select(OTPAccountModel).where(OTPAccountModel.id == acc["id"])
-                ).first()
-                if model:
-                    model.secret_encrypted = acc["secret_encrypted"]
-                    model.github_token_encrypted = acc["github_token_encrypted"]
-            session.commit()
-
-    def _get_all_app_secrets_encrypted(self) -> list[dict]:
-        """Get app secrets as raw encrypted dicts."""
-        from src.storage.database import get_session
-        from src.storage.models import AppSecretModel
-
-        with get_session(self._db_path) as session:
-            models = session.exec(select(AppSecretModel)).all()
-            return [
-                {
-                    "key": m.key,
-                    "value_encrypted": m.value_encrypted,
-                }
-                for m in models
-            ]
-
-    def _save_all_app_secrets_encrypted(self, app_secrets: list[dict]) -> None:
-        """Save re-encrypted app secret data."""
-        from src.storage.database import get_session
-        from src.storage.models import AppSecretModel
-
-        with get_session(self._db_path) as session:
-            for item in app_secrets:
-                model = session.get(AppSecretModel, item["key"])
-                if model:
-                    model.value_encrypted = item["value_encrypted"]
-                    model.updated_at = datetime.now(timezone.utc)
-            session.commit()
+        validate_account(account)
+        return account

@@ -7,14 +7,15 @@ a lively empty-state illustration, and colour-coded group headers.
 from __future__ import annotations
 
 import asyncio
-from typing import Callable, Optional
+import time
+from collections.abc import Callable
 
 import flet as ft
 
-from src.core.otp import OTPAccount, OTPService
+from src.core.otp import OTPAccount, OTPService, OTPType
 from src.core.vault import Vault
 from src.ui.components.otp_card import OTPCard
-from src.ui.flet_compat import padding_all, padding_only, padding_symmetric
+from src.ui.flet_compat import padding_all, padding_only, padding_symmetric, show_snack_bar
 from src.ui.theme import BRAND_GRADIENT, get_color_for_issuer
 from src.utils.clipboard import copy_to_clipboard
 
@@ -26,14 +27,22 @@ class HomePage(ft.Column):
         self,
         vault: Vault,
         page: ft.Page,
-        on_add: Optional[Callable] = None,
+        on_add: Callable | None = None,
+        on_activity: Callable[[], bool] | None = None,
     ):
         super().__init__()
         self.vault = vault
         self.app_page = page
         self._on_add = on_add
+        self._on_activity = on_activity
+        self._mounted = True
+        self._session_id = vault.session_id
+        self._dialog: ft.DialogControl | None = None
+        self._invalid_count = 0
+        self._visible_totp: list[OTPCard] = []
+        self._search_task: asyncio.Task | None = None
         self._cards: dict[str, OTPCard] = {}
-        self._refresh_task: Optional[asyncio.Task] = None
+        self._refresh_task: asyncio.Task | None = None
 
         # Search bar
         self._search_field = ft.TextField(
@@ -178,35 +187,79 @@ class HomePage(ft.Column):
         ]
 
     def did_mount(self):
-        self._load_accounts()
+        self.refresh_accounts()
         self._start_refresh()
 
     def will_unmount(self):
-        self._stop_refresh()
-
-    def _load_accounts(self, filter_text: str = "") -> None:
+        self._mounted = False
+        self._dialog = None
+        for task in (self._search_task, self._refresh_task):
+            if task is not None:
+                task.cancel()
+        self._search_task = self._refresh_task = None
+        self._visible_totp.clear()
         self._cards.clear()
         self._account_list.controls.clear()
 
-        if not self.vault.is_unlocked:
-            self._account_list.controls.append(self._empty_state)
-            self.update()
+    def _active(self) -> bool:
+        return (
+            self._mounted
+            and self.vault.is_unlocked
+            and self.vault.session_id == self._session_id
+        )
+
+    def _can_interact(self, account: OTPAccount | None = None) -> bool:
+        if not self._active():
+            return False
+        if account is not None:
+            card = self._cards.get(account.id)
+            if card is None or card.account is not account:
+                return False
+        return self._on_activity is None or self._on_activity()
+
+    def refresh_accounts(self) -> None:
+        if not self._active():
             return
+        accounts, self._invalid_count = self.vault.get_display_accounts()
+        self._cards = {
+            account.id: OTPCard(
+                account=account,
+                on_copy=self._copy_account,
+                on_long_press=self._show_account_options,
+                on_advance=self._advance_hotp,
+            )
+            for account in accounts
+        }
+        self._render_accounts()
 
-        accounts = self.vault.get_all_accounts()
+    def _render_accounts(self) -> None:
+        self._visible_totp.clear()
+        self._account_list.controls.clear()
 
-        if filter_text:
-            filter_lower = filter_text.lower()
+        if self._invalid_count:
+            self._account_list.controls.append(
+                ft.Text(
+                    f"Could not display {self._invalid_count} invalid account(s). "
+                    "Your saved data is unchanged.",
+                    color=ft.Colors.ORANGE,
+                )
+            )
+
+        query = (self._search_field.value or "").strip().casefold()
+        accounts = [card.account for card in self._cards.values()]
+        if query:
             accounts = [
-                a
-                for a in accounts
-                if filter_lower in a.issuer.lower()
-                or filter_lower in a.name.lower()
-                or filter_lower in (a.notes or "").lower()
+                a for a in accounts
+                if query in a.issuer.casefold()
+                or query in a.name.casefold()
+                or query in (a.notes or "").casefold()
             ]
 
         if not accounts:
-            self._account_list.controls.append(self._empty_state)
+            if query:
+                self._account_list.controls.append(ft.Text("No matching accounts"))
+            elif not self._invalid_count:
+                self._account_list.controls.append(self._empty_state)
             self.update()
             return
 
@@ -257,49 +310,92 @@ class HomePage(ft.Column):
             )
 
             for acc in group_accounts:
-                card = OTPCard(
-                    account=acc,
-                    on_copy=lambda code: copy_to_clipboard(self.app_page, code),
-                    on_long_press=self._show_account_options,
-                )
-                self._cards[acc.id] = card
+                card = self._cards[acc.id]
+                if acc.otp_type == OTPType.TOTP:
+                    card.refresh()
+                    self._visible_totp.append(card)
                 self._account_list.controls.append(card)
 
         self.update()
 
     def _on_search(self, e) -> None:
-        self._load_accounts(e.control.value)
+        if not self._can_interact():
+            return
+        if self._search_task:
+            self._search_task.cancel()
+
+        async def _filter():
+            await asyncio.sleep(0.15)
+            if self._active():
+                self._render_accounts()
+
+        self._search_task = asyncio.create_task(_filter())
+
+    def _refresh_cards(self, now: int) -> None:
+        if self._active() and self._visible_totp:
+            for card in self._visible_totp:
+                card.refresh(now)
+            self._account_list.update()
 
     def _start_refresh(self) -> None:
         async def _refresh_loop():
-            while True:
-                for card in self._cards.values():
-                    card.refresh()
-                    card.update()
-                await asyncio.sleep(1)
+            while self._active():
+                await asyncio.sleep(1 - time.time() % 1)
+                self._refresh_cards(int(time.time()))
 
         self._refresh_task = asyncio.create_task(_refresh_loop())
 
-    def _stop_refresh(self) -> None:
-        if self._refresh_task:
-            self._refresh_task.cancel()
-            self._refresh_task = None
+    async def _copy_account(self, account: OTPAccount) -> None:
+        if self._can_interact(account):
+            await copy_to_clipboard(self.app_page, OTPService.generate_for_account(account))
+
+    def _advance_hotp(self, account: OTPAccount) -> None:
+        if account.otp_type != OTPType.HOTP or not self._can_interact(account):
+            return
+        try:
+            account.counter = self.vault.advance_hotp(account.id, account.counter)
+        except Exception:
+            show_snack_bar(
+                self.app_page,
+                ft.SnackBar(content=ft.Text("Could not advance the code. Please reload.")),
+            )
+            return
+        card = self._cards[account.id]
+        card.refresh()
+        card.update()
+
+    def _show_dialog(self, dialog: ft.DialogControl) -> None:
+        def _dismissed(e):
+            # A previous sheet can finish closing after its confirmation opens.
+            if self._dialog is dialog:
+                self._dialog = None
+
+        self._dialog = dialog
+        dialog.on_dismiss = _dismissed
+        self.app_page.show_dialog(dialog)
+
+    def _close_dialog(self, dialog: ft.DialogControl) -> bool:
+        if self._dialog is not dialog or not dialog.open or not self._can_interact():
+            return False
+        self._dialog = None
+        # A snack bar from an earlier asynchronous copy may now be on top.
+        dialog.open = False
+        dialog.update()
+        return True
 
     def _show_account_options(self, account: OTPAccount) -> None:
+        if self._dialog is not None or not self._can_interact(account):
+            return
         issuer_color = get_color_for_issuer(account.issuer)
-
-        def _close(e):
-            bottom_sheet.open = False
-            self.app_page.update()
+        account_id = account.id
 
         def _delete(e):
-            bottom_sheet.open = False
-            self.app_page.update()
-            self._confirm_delete(account)
+            if self._close_dialog(bottom_sheet) and account_id in self._cards:
+                self._confirm_delete(self._cards[account_id].account)
 
-        def _edit(e):
-            bottom_sheet.open = False
-            self.app_page.update()
+        async def _copy(e):
+            if self._close_dialog(bottom_sheet) and account_id in self._cards:
+                await self._copy_account(self._cards[account_id].account)
 
         bottom_sheet = ft.BottomSheet(
             content=ft.Container(
@@ -362,22 +458,6 @@ class HomePage(ft.Column):
                         ft.Container(height=4),
                         ft.ListTile(
                             leading=ft.Container(
-                                content=ft.Icon(
-                                    ft.Icons.EDIT, color=issuer_color
-                                ),
-                                width=36,
-                                height=36,
-                                border_radius=10,
-                                bgcolor=ft.Colors.with_opacity(
-                                    0.1, issuer_color
-                                ),
-                                alignment=ft.Alignment.CENTER,
-                            ),
-                            title=ft.Text("Edit", weight=ft.FontWeight.W_600),
-                            on_click=_edit,
-                        ),
-                        ft.ListTile(
-                            leading=ft.Container(
                                 content=ft.Icon(ft.Icons.COPY, color="#10B981"),
                                 width=36,
                                 height=36,
@@ -389,14 +469,7 @@ class HomePage(ft.Column):
                                 "Copy current code",
                                 weight=ft.FontWeight.W_600,
                             ),
-                            on_click=lambda _: (
-                                copy_to_clipboard(
-                                    self.app_page,
-                                    OTPService.generate_for_account(account),
-                                ),
-                                setattr(bottom_sheet, "open", False),
-                                self.app_page.update(),
-                            ),
+                            on_click=_copy,
                         ),
                         ft.ListTile(
                             leading=ft.Container(
@@ -426,16 +499,15 @@ class HomePage(ft.Column):
             ),
         )
 
-        self.app_page.overlay.append(bottom_sheet)
-        bottom_sheet.open = True
-        self.app_page.update()
+        self._show_dialog(bottom_sheet)
 
     def _confirm_delete(self, account: OTPAccount) -> None:
+        account_id = account.id
+
         def _do_delete(e):
-            self.vault.delete_account(account.id)
-            dialog.open = False
-            self.app_page.update()
-            self._load_accounts()
+            if self._close_dialog(dialog) and account_id in self._cards:
+                self.vault.delete_account(account_id)
+                self.refresh_accounts()
 
         dialog = ft.AlertDialog(
             title=ft.Text("Delete Account", weight=ft.FontWeight.W_700),
@@ -445,11 +517,7 @@ class HomePage(ft.Column):
             ),
             shape=ft.RoundedRectangleBorder(radius=16),
             actions=[
-                ft.TextButton(
-                    "Cancel",
-                    on_click=lambda _: setattr(dialog, "open", False)
-                    or self.app_page.update(),
-                ),
+                ft.TextButton("Cancel", on_click=lambda _: self._close_dialog(dialog)),
                 ft.TextButton(
                     "Delete",
                     on_click=_do_delete,
@@ -457,9 +525,4 @@ class HomePage(ft.Column):
                 ),
             ],
         )
-        self.app_page.overlay.append(dialog)
-        dialog.open = True
-        self.app_page.update()
-
-    def refresh_accounts(self) -> None:
-        self._load_accounts()
+        self._show_dialog(dialog)

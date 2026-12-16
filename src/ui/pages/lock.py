@@ -1,20 +1,21 @@
 """Lock screen page - Password entry to unlock the vault.
 
 Design: full-bleed brand gradient background, a frosted-glass card
-holding the password form, and a glowing shield icon.
+holding the password form, and the app logo.
 """
 
 from __future__ import annotations
 
+import math
 import time
-from typing import Callable, Optional
+from collections.abc import Callable
 
 import flet as ft
 
 from src.config import Config
-from src.core.vault import Vault, VaultUnlockError
+from src.core.vault import Vault, VaultError, VaultUnlockError, validate_master_password
 from src.ui.flet_compat import border_all, padding_all, show_snack_bar
-from src.ui.theme import BRAND_GRADIENT
+from src.ui.theme import BRAND_GRADIENT, brand_logo
 
 
 class LockPage(ft.Column):
@@ -24,7 +25,7 @@ class LockPage(ft.Column):
         self,
         vault: Vault,
         page: ft.Page,
-        on_unlock: Optional[Callable] = None,
+        on_unlock: Callable | None = None,
     ):
         super().__init__()
         self.vault = vault
@@ -33,29 +34,20 @@ class LockPage(ft.Column):
         self._failed_attempts = 0
         self._locked_until: float | None = None
         self._is_creating = False
+        self._active = True
 
-        # Glowing shield icon in a gradient circle
-        self._shield_icon = ft.Container(
-            content=ft.Icon(ft.Icons.SHIELD, size=56, color=ft.Colors.WHITE),
-            width=88,
-            height=88,
-            border_radius=44,
-            gradient=BRAND_GRADIENT,
-            alignment=ft.Alignment.CENTER,
-            shadow=[
-                ft.BoxShadow(
-                    spread_radius=0,
-                    blur_radius=24,
-                    color=ft.Colors.with_opacity(0.45, "#6366F1"),
-                    offset=ft.Offset(0, 8),
-                ),
-            ],
+        self._brand = ft.Container(
+            content=brand_logo(96),
+            padding=8,
+            border_radius=26,
+            bgcolor=ft.Colors.WHITE,
+            shadow=[ft.BoxShadow(blur_radius=22, color=ft.Colors.with_opacity(0.22, "#173A88"))],
         )
 
         # App title area
         self._title = ft.Column(
             controls=[
-                self._shield_icon,
+                self._brand,
                 ft.Container(height=12),
                 ft.Text(
                     "2FA Authenticator",
@@ -215,11 +207,19 @@ class LockPage(ft.Column):
             else:
                 self._is_creating = False
         except Exception:
-            pass
+            self._show_error("Could not read your vault. Check storage and reopen the app.")
+            return
         self.update()
+
+    def will_unmount(self) -> None:
+        self._active = False
+        self._password_field.value = ""
+        self._confirm_field.value = ""
 
     async def _on_submit(self, e) -> None:
         """Handle password submission."""
+        if not self._active:
+            return
         self._submit_btn.scale = 0.96
         self.update()
 
@@ -232,7 +232,7 @@ class LockPage(ft.Column):
             return
 
         if self._locked_until is not None:
-            remaining_seconds = int(self._locked_until - time.monotonic())
+            remaining_seconds = math.ceil(self._locked_until - time.monotonic())
             if remaining_seconds > 0:
                 self._show_error(
                     f"Too many failed attempts. Wait {remaining_seconds} seconds."
@@ -258,18 +258,17 @@ class LockPage(ft.Column):
             else:
                 await self._unlock_vault(password)
         finally:
-            self._submit_btn.scale = 1.0
-            self.update()
+            if self._active:
+                self._submit_btn.scale = 1.0
+                self.update()
 
     async def _create_vault(self, password: str) -> None:
         confirm = self._confirm_field.value
         if password != confirm:
             self._show_error("Passwords do not match")
             return
-        if len(password) < 8:
-            self._show_error("Password must be at least 8 characters")
-            return
         try:
+            validate_master_password(password)
             self.vault.create(password)
             show_snack_bar(
                 self.app_page,
@@ -280,8 +279,10 @@ class LockPage(ft.Column):
             )
             if self._on_unlock:
                 self._on_unlock()
-        except Exception as ex:
-            self._show_error(f"Failed to create vault: {ex}")
+        except VaultError as ex:
+            self._show_error(str(ex))
+        except Exception:
+            self._show_error("Could not create the vault. Check your storage and try again.")
 
     async def _unlock_vault(self, password: str) -> None:
         try:
@@ -301,8 +302,8 @@ class LockPage(ft.Column):
                     f"Too many failed attempts. Wait {Config.UNLOCK_DELAY_SECONDS} seconds."
                 )
                 self._locked_until = time.monotonic() + Config.UNLOCK_DELAY_SECONDS
-        except Exception as ex:
-            self._show_error(f"Error: {ex}")
+        except Exception:
+            self._show_error("Could not open the vault. Check your storage and try again.")
 
     def _show_error(self, message: str) -> None:
         self._error_text.value = message

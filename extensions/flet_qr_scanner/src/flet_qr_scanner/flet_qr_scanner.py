@@ -1,4 +1,3 @@
-from typing import Optional
 
 import flet as ft
 from flet.controls.control_event import ControlEventHandler
@@ -21,5 +20,5 @@ class FletQrScanner(ft.LayoutControl):
     torch: bool = False
     """Whether the torch/flashlight is enabled."""
 
-    on_detect: Optional[ControlEventHandler["FletQrScanner"]] = None
+    on_detect: ControlEventHandler["FletQrScanner"] | None = None
     """Called when a code is decoded; ``event.data`` holds the decoded string."""

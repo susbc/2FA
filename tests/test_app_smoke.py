@@ -62,7 +62,7 @@ def test_app_constructs_and_shows_lock(app):
 
 
 def test_every_page_builds_after_unlock(app):
-    application, _, db_path = app
+    application, _, _ = app
 
     # Create and unlock a real vault so pages that read accounts work.
     vault = application._vault

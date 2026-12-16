@@ -9,10 +9,10 @@ class ModernClipboard:
     def __init__(self):
         self.value = ""
 
-    def set(self, value):
+    async def set(self, value):
         self.value = value
 
-    def get(self):
+    async def get(self):
         return self.value
 
 
@@ -41,20 +41,21 @@ class LegacyPage:
         self.snack = snack
 
 
-def test_clipboard_helpers_support_modern_flet_api():
+async def test_clipboard_helpers_support_modern_flet_api(monkeypatch):
     page = ModernPage()
+    monkeypatch.setattr(ft, "Clipboard", lambda: page.clipboard)
 
-    set_clipboard(page, "123456")
+    await set_clipboard(page, "123456")
 
-    assert get_clipboard(page) == "123456"
+    assert await get_clipboard(page) == "123456"
 
 
-def test_clipboard_helpers_support_legacy_flet_api():
+async def test_clipboard_helpers_support_legacy_flet_api():
     page = LegacyPage()
 
-    set_clipboard(page, "654321")
+    await set_clipboard(page, "654321")
 
-    assert get_clipboard(page) == "654321"
+    assert await get_clipboard(page) == "654321"
 
 
 def test_show_snack_bar_supports_modern_overlay_api():

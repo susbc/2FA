@@ -26,7 +26,7 @@ class KeyDerivationParams:
     time_cost: int = 3
     memory_cost: int = 65536  # 64 MB in KB
     parallelism: int = 4
-    hash_len: int = 32        # 256-bit key
+    hash_len: int = 32  # 256-bit key
 
     def to_dict(self) -> dict:
         return {
@@ -39,13 +39,26 @@ class KeyDerivationParams:
 
     @classmethod
     def from_dict(cls, data: dict) -> KeyDerivationParams:
-        return cls(
-            salt=base64.b64decode(data["salt"]),
-            time_cost=data["time_cost"],
-            memory_cost=data["memory_cost"],
-            parallelism=data["parallelism"],
-            hash_len=data["hash_len"],
-        )
+        """Bound costs before passing an unauthenticated backup header to Argon2."""
+        if not isinstance(data, dict):
+            raise ValueError("Invalid key derivation parameters.")
+        salt = data.get("salt")
+        if not isinstance(salt, str) or len(salt) > 88:
+            raise ValueError("Invalid key derivation salt.")
+        decoded = base64.b64decode(salt, validate=True)
+        if not 8 <= len(decoded) <= 64:
+            raise ValueError("Invalid key derivation salt.")
+        for field in ("time_cost", "memory_cost", "parallelism", "hash_len"):
+            if type(data.get(field)) is not int:
+                raise ValueError("Invalid key derivation parameters.")
+        if not (
+            1 <= data["parallelism"] <= 8
+            and 1 <= data["time_cost"] <= 6
+            and 8 * data["parallelism"] <= data["memory_cost"] <= 65536
+            and data["hash_len"] == 32
+        ):
+            raise ValueError("Unsupported key derivation parameters.")
+        return cls(decoded, data["time_cost"], data["memory_cost"], data["parallelism"])
 
     @classmethod
     def generate(cls, **kwargs) -> KeyDerivationParams:
@@ -144,5 +157,5 @@ def verify_master_key(fernet: Fernet, token: bytes) -> bool:
     try:
         plaintext = decrypt(fernet, token)
         return plaintext == "two-fa-vault-verify-v1"
-    except (InvalidToken, Exception):
+    except (InvalidToken, UnicodeDecodeError):
         return False

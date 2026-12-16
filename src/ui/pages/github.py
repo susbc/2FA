@@ -7,12 +7,14 @@ sections with colourful icon badges and pill buttons.
 from __future__ import annotations
 
 import asyncio
-from typing import Optional
+import logging
+from collections.abc import Callable
 
 import flet as ft
 
+from src.core.otp import OTPType
 from src.core.vault import Vault
-from src.github.api import GitHubAPI
+from src.github.api import GitHubAPI, GitHubUser
 from src.github.oauth import GitHubOAuth
 from src.ui.components.github_card import GitHubCard
 from src.ui.flet_compat import (
@@ -33,16 +35,28 @@ class GitHubPage(ft.Column):
         vault: Vault,
         page: ft.Page,
         client_id: str = "",
+        on_activity: Callable[[], bool] | None = None,
     ):
         super().__init__()
         self.vault = vault
         self.app_page = page
         self._client_id = client_id
-        self._oauth: Optional[GitHubOAuth] = None
+        self._on_activity = on_activity
         self._api = GitHubAPI()
-        self._device_flow_task: Optional[asyncio.Task] = None
+        self._session_id = vault.session_id
+        self._mounted = False
+        self._connection_task: asyncio.Task | None = None
+        self._refresh_task: asyncio.Task | None = None
+        self._connection_status = ft.Text("", size=13, weight=ft.FontWeight.W_600)
+        self._profile = ft.Text("", size=16, weight=ft.FontWeight.W_700)
+        self._profile_detail = ft.Text("", size=13)
+        self._avatar = ft.CircleAvatar(content=ft.Text(""), radius=22)
 
         self._status_text = ft.Text("", size=14, text_align=ft.TextAlign.CENTER)
+
+        self._forget_connection = ft.TextButton(
+            "Remove saved connection", on_click=self._disconnect, visible=False
+        )
 
         # -- Login section ------------------------------------------------
         self._login_section = ft.Column(
@@ -75,12 +89,13 @@ class GitHubPage(ft.Column):
                     text_align=ft.TextAlign.CENTER,
                 ),
                 ft.Text(
-                    "Link your GitHub account to manage 2FA\nand view your security status.",
+                    "Connect to check your GitHub 2FA status.\nLocal codes are also available on Home.",
                     size=14,
                     color=ft.Colors.with_opacity(0.55, ft.Colors.ON_SURFACE),
                     text_align=ft.TextAlign.CENTER,
                 ),
                 self._status_text,
+                self._forget_connection,
                 ft.Container(
                     content=ft.Row(
                         controls=[
@@ -147,14 +162,13 @@ class GitHubPage(ft.Column):
                 button(
                     "Open GitHub",
                     icon=ft.Icons.OPEN_IN_BROWSER,
-                    on_click=lambda _: self.app_page.launch_url(
-                        "https://github.com/login/device"
-                    ),
+                    on_click=self._open_device_page,
                     style=ft.ButtonStyle(
                         shape=ft.RoundedRectangleBorder(radius=12),
                     ),
                 ),
                 ft.ProgressRing(width=24, height=24, color="#6366F1"),
+                ft.TextButton("Cancel", on_click=self._cancel_flow),
                 ft.Text(
                     "Waiting for authorization...",
                     size=14,
@@ -173,18 +187,9 @@ class GitHubPage(ft.Column):
             controls=[
                 ft.Row(
                     controls=[
-                        ft.CircleAvatar(content=ft.Text(""), radius=22),
+                        self._avatar,
                         ft.Column(
-                            controls=[
-                                ft.Text("", size=16, weight=ft.FontWeight.W_700),
-                                ft.Text(
-                                    "",
-                                    size=13,
-                                    color=ft.Colors.with_opacity(
-                                        0.55, ft.Colors.ON_SURFACE
-                                    ),
-                                ),
-                            ],
+                            controls=[self._profile, self._profile_detail, self._connection_status],
                             spacing=2,
                             expand=True,
                         ),
@@ -206,7 +211,7 @@ class GitHubPage(ft.Column):
                     bgcolor=ft.Colors.with_opacity(0.06, ft.Colors.ON_SURFACE),
                 ),
                 ft.Text(
-                    "Your GitHub 2FA Accounts",
+                    "Local GitHub TOTP accounts",
                     size=16,
                     weight=ft.FontWeight.W_700,
                 ),
@@ -232,18 +237,14 @@ class GitHubPage(ft.Column):
                                 ft.Text(
                                     "Security integration",
                                     size=12,
-                                    color=ft.Colors.with_opacity(
-                                        0.8, ft.Colors.WHITE
-                                    ),
+                                    color=ft.Colors.with_opacity(0.8, ft.Colors.WHITE),
                                 ),
                             ],
                             spacing=2,
                             expand=True,
                         ),
                         ft.Container(
-                            content=ft.Icon(
-                                ft.Icons.CODE, size=22, color=ft.Colors.WHITE
-                            ),
+                            content=ft.Icon(ft.Icons.CODE, size=22, color=ft.Colors.WHITE),
                             width=38,
                             height=38,
                             border_radius=12,
@@ -262,143 +263,189 @@ class GitHubPage(ft.Column):
             self._connected_section,
         ]
 
-    def did_mount(self):
-        self._check_existing_connection()
+    def did_mount(self) -> None:
+        self._mounted = True
+        if self._active():
+            self._connection_task = asyncio.create_task(self._connect(restore=True))
 
-    def _check_existing_connection(self) -> None:
-        if not self.vault.is_unlocked:
-            return
-        connection = self.vault.get_github_connection()
-        if connection:
-            self._show_connected(connection["token"])
+    def will_unmount(self) -> None:
+        self._mounted = False
+        self._stop_tasks()
+        self._clear_connection_ui()
 
-    def _show_connected(self, token: str) -> None:
-        try:
-            user = self._api.get_user(token)
-            self._login_section.visible = False
-            self._device_code_section.visible = False
-            self._connected_section.visible = True
+    def _active(self) -> bool:
+        return (
+            self._mounted and self.vault.is_unlocked and self.vault.session_id == self._session_id
+        )
 
-            row = self._connected_section.controls[0]
-            row.controls[0].foreground_image_src = user.avatar_url
-            row.controls[0].content = ft.Text(user.login[0].upper())
-            row.controls[1].controls[0].value = user.login
-            row.controls[1].controls[1].value = user.name or user.email or ""
+    def _allow_action(self) -> bool:
+        """Only a user gesture may extend the idle timeout."""
+        return self._active() and (self._on_activity is None or self._on_activity())
 
-            self._load_github_accounts(token)
-            self.update()
-        except Exception:
-            pass
+    def _stop_tasks(self) -> None:
+        for task in (self._connection_task, self._refresh_task):
+            if task:
+                task.cancel()
+        self._connection_task = self._refresh_task = None
 
-    def _load_github_accounts(self, token: str) -> None:
+    def _clear_connection_ui(self) -> None:
+        self._device_code_text.value = ""
         self._accounts_list.controls.clear()
-        accounts = self.vault.get_all_accounts()
-        github_accounts = [a for a in accounts if a.is_github]
+        self._profile.value = self._profile_detail.value = self._connection_status.value = ""
+        self._avatar.foreground_image_src = None
+        self._avatar.content = ft.Text("")
+        self._login_section.visible = True
+        self._device_code_section.visible = self._connected_section.visible = False
+        self._status_text.value = ""
+        self._forget_connection.visible = False
 
-        if not github_accounts:
-            self._accounts_list.controls.append(
-                ft.Container(
-                    content=ft.Column(
-                        controls=[
-                            ft.Icon(
-                                ft.Icons.INFO_OUTLINE,
-                                size=40,
-                                color=ft.Colors.with_opacity(
-                                    0.3, ft.Colors.ON_SURFACE
-                                ),
-                            ),
-                            ft.Text(
-                                "No GitHub 2FA accounts found.\nAdd one from the Home page.",
-                                text_align=ft.TextAlign.CENTER,
-                                size=13,
-                                color=ft.Colors.with_opacity(
-                                    0.5, ft.Colors.ON_SURFACE
-                                ),
-                            ),
-                        ],
-                        horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-                        spacing=8,
-                    ),
-                    padding=padding_all(24),
-                    alignment=ft.Alignment.CENTER,
-                )
-            )
+    def _cancel_flow(self, e) -> None:
+        if self._active():
+            self._stop_tasks()
+            self._clear_connection_ui()
+            self.update()
+
+    def _start_device_flow(self, e) -> None:
+        if not self._allow_action() or self._connection_task:
             return
-
-        for acc in github_accounts:
-            card = GitHubCard(
-                account=acc,
-                on_copy=lambda code: copy_to_clipboard(self.app_page, code),
-                on_login=lambda a: self.app_page.launch_url(
-                    "https://github.com/login"
-                ),
-            )
-            self._accounts_list.controls.append(card)
-
-    async def _start_device_flow(self, e) -> None:
         if not self._client_id:
-            self._status_text.value = (
-                "GitHub Client ID not configured. Set it in Settings."
-            )
+            self._status_text.value = "GitHub Client ID not configured. Set it in Settings."
             self._status_text.color = ft.Colors.RED
             self.update()
             return
+        self._forget_connection.visible = False
+        self._connection_task = asyncio.create_task(self._connect(restore=False))
 
-        self._oauth = GitHubOAuth(client_id=self._client_id)
+    async def _connect(self, *, restore: bool) -> None:
+        """Own all HTTP requests in one cancellable task for this unlock session."""
         try:
-            self._status_text.value = "Starting authorization..."
+            if not self._active():
+                return
+            if restore:
+                connection = self.vault.get_github_connection()
+                if not connection:
+                    return
+                token = connection["token"]
+                self._status_text.value = "Checking connection..."
+            else:
+                self._status_text.value = "Starting authorization..."
             self._status_text.color = "#6366F1"
             self.update()
+            if not restore:
+                oauth = GitHubOAuth(self._client_id)
+                device = await oauth.device_flow_start_async()
+                if not self._current_request():
+                    return
+                self._login_section.visible = False
+                self._device_code_section.visible = True
+                self._device_code_text.value = device.user_code
+                self.update()
+                token = (await oauth.device_flow_poll_async(device)).access_token
+                if not self._current_request():
+                    return
 
-            device = await asyncio.to_thread(self._oauth.device_flow_start)
+            user = await self._api.get_user_async(token)
+            if not self._current_request():
+                return
+            if not restore:
+                self.vault.save_github_connection(
+                    user.login, token, expected_session_id=self._session_id
+                )
+            self._show_connected(user)
+        except Exception as exc:
+            # HTTP and vault errors may contain credentials. Never log response bodies.
+            logging.warning("GitHub connection failed (%s)", type(exc).__name__)
+            if self._current_request():
+                self._clear_connection_ui()
+                self._forget_connection.visible = restore
+                self._status_text.value = (
+                    "Could not verify the GitHub connection. Check your network or reconnect."
+                    if restore
+                    else "GitHub authorization failed. Check the Client ID and try again."
+                )
+                self._status_text.color = ft.Colors.RED
+                self.update()
+        finally:
+            if self._connection_task is asyncio.current_task():
+                self._connection_task = None
 
-            self._login_section.visible = False
-            self._device_code_section.visible = True
-            self._device_code_text.value = device.user_code
-            self.update()
+    def _current_request(self) -> bool:
+        return self._active() and self._connection_task is asyncio.current_task()
 
-            self._device_flow_task = asyncio.create_task(
-                self._poll_for_token(device.device_code, device.interval)
+    def _show_connected(self, user: GitHubUser) -> None:
+        self._avatar.foreground_image_src = user.avatar_url or None
+        self._avatar.content = ft.Text(user.login[:1].upper())
+        self._profile.value = user.login
+        self._profile_detail.value = user.name or user.email or ""
+        self._connection_status.value = {
+            True: "2FA enabled",
+            False: "2FA disabled",
+            None: "2FA status unavailable",
+        }[user.two_factor_enabled]
+        self._device_code_text.value = ""
+        self._login_section.visible = self._device_code_section.visible = False
+        self._connected_section.visible = True
+        accounts, invalid = self.vault.get_display_accounts()
+        cards = [
+            GitHubCard(account=account, on_copy=self._copy, on_login=self._open_login)
+            for account in accounts
+            if account.is_github and account.otp_type == OTPType.TOTP
+        ]
+        self._accounts_list.controls.clear()
+        if invalid:
+            self._accounts_list.controls.append(
+                ft.Text(f"Skipped {invalid} unreadable vault entries.", color=ft.Colors.ORANGE)
             )
-        except Exception as ex:
-            self._status_text.value = f"Error: {ex}"
-            self._status_text.color = ft.Colors.RED
-            self.update()
+        if cards:
+            self._accounts_list.controls.extend(cards)
+        else:
+            self._accounts_list.controls.append(
+                ft.Text("No local GitHub TOTP accounts. Add one from Home.")
+            )
+        self.update()
+        if cards:
+            self._refresh_task = asyncio.create_task(self._refresh_codes(cards))
 
-    async def _poll_for_token(
-        self, device_code: str, interval: int
-    ) -> None:
+    async def _refresh_codes(self, cards: list[GitHubCard]) -> None:
+        while self._active():
+            await asyncio.sleep(1)
+            if not self._active():
+                return
+            changed = False
+            for card in cards:
+                if card.refresh():
+                    changed = True
+            if changed:
+                self._accounts_list.update()
+
+    async def _copy(self, code: str) -> None:
+        if self._connected_section.visible and self._allow_action():
+            await copy_to_clipboard(self.app_page, code)
+
+    async def _open_device_page(self, e) -> None:
+        await self._launch("https://github.com/login/device")
+
+    async def _open_login(self) -> None:
+        await self._launch("https://github.com/login")
+
+    async def _launch(self, url: str) -> None:
+        if not self._allow_action():
+            return
         try:
-            token_resp = await asyncio.to_thread(
-                self._oauth.device_flow_poll, device_code, interval
-            )
-            user = await asyncio.to_thread(
-                self._api.get_user, token_resp.access_token
-            )
-            self.vault.save_github_connection(
-                user.login, token_resp.access_token
-            )
-            self._device_code_section.visible = False
-            self._show_connected(token_resp.access_token)
-
-            show_snack_bar(
-                self.app_page,
-                ft.SnackBar(
-                    content=ft.Text("Successfully connected to GitHub!"),
-                    bgcolor=ft.Colors.GREEN,
-                ),
-            )
-        except Exception as ex:
-            self._device_code_section.visible = False
-            self._login_section.visible = True
-            self._status_text.value = f"Authorization failed: {ex}"
-            self._status_text.color = ft.Colors.RED
-            self.update()
+            await ft.UrlLauncher().launch_url(url)
+        except Exception:
+            if self._active():
+                show_snack_bar(self.app_page, ft.SnackBar(content=ft.Text(f"Open {url} manually.")))
 
     def _disconnect(self, e) -> None:
-        if self.vault.is_unlocked:
+        if not self._allow_action():
+            return
+        try:
             self.vault.clear_github_connection()
-        self._connected_section.visible = False
-        self._login_section.visible = True
-        self._status_text.value = ""
-        self.update()
+        except Exception as exc:
+            logging.warning("GitHub disconnect failed (%s)", type(exc).__name__)
+            show_snack_bar(
+                self.app_page, ft.SnackBar(content=ft.Text("Could not remove GitHub connection."))
+            )
+            return
+        self._cancel_flow(e)

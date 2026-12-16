@@ -80,7 +80,7 @@ class TestGetUser:
         assert user.name is None
         assert user.email is None
         assert user.avatar_url == ""
-        assert user.two_factor_enabled is False
+        assert user.two_factor_enabled is None
 
     def test_non_200_raises(self, patch_httpx):
         patch_httpx(FakeResponse(401, {}, text="unauthorized"))
@@ -97,7 +97,7 @@ class TestCheck2FAStatus:
             )
         )
         status = GitHubAPI().check_2fa_status("tok")
-        assert status == {"login": "u", "two_factor_enabled": True, "has_totp": True}
+        assert status == {"login": "u", "two_factor_enabled": True, "has_totp": None}
 
     def test_disabled_has_totp_none(self, patch_httpx):
         patch_httpx(

@@ -1,0 +1,44 @@
+name: iPhone package
+on:
+  workflow_dispatch:
+  push:
+    branches: ['codex/release-*']
+    paths-ignore:
+      - 'README.md'
+      - 'docs/**'
+      - 'tests/**'
+
+permissions:
+  contents: read
+
+jobs:
+  ios:
+    name: Build unsigned device IPA
+    runs-on: macos-15
+    timeout-minutes: 40
+    env:
+      COCOAPODS_DISABLE_STATS: 'true'
+      FLUTTER_SUPPRESS_ANALYTICS: 'true'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Set up the toolchain
+        run: |
+          xcodebuild -version
+          pod --version
+          python -m pip install "flet[cli]==0.85.3"
+          git clone -q --depth 1 --branch 3.41.7 https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/flutter/bin/flutter" precache --ios
+      - name: Archive for iPhone and verify the IPA
+        run: bash scripts/build-ipa.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios-unsigned
+          path: build/ipa/two-fa-authenticator-ios-unsigned.ipa
+          if-no-files-found: error
+          compression-level: 0

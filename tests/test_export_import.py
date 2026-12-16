@@ -2,13 +2,15 @@
 
 import json
 
-from src.core.otp import OTPAccount, OTPType, Algorithm
+import pytest
+
+from src.core.otp import Algorithm, OTPAccount, OTPType
 from src.utils.export_import import (
-    export_uri_list,
-    import_uri_list,
     export_json,
-    import_json,
+    export_uri_list,
     import_aegis_backup,
+    import_json,
+    import_uri_list,
 )
 
 
@@ -67,6 +69,11 @@ class TestUriList:
 
 
 class TestJson:
+    def test_short_secret_rejects_entire_batch(self):
+        entries = [{"secret": "GEZDGNBVGY3TQOJQ"}, {"secret": "MZXW6"}]
+        with pytest.raises(ValueError, match="position 2"):
+            import_json(json.dumps(entries))
+
     def test_export_produces_valid_json(self):
         text = export_json(_sample_accounts())
         data = json.loads(text)
@@ -154,13 +161,13 @@ class TestAegisImport:
                     "type": "hotp",
                     "issuer": "Service",
                     "name": "user",
-                    "info": {"secret": "ABC", "algo": 0, "counter": 7},
+                    "info": {"secret": "GEZDGNBVGY3TQOJQ", "algo": 0, "counter": 7},
                 },
                 {
                     "type": "totp",
                     "issuer": "Other",
                     "name": "user2",
-                    "info": {"secret": "DEF", "algo": 2},
+                    "info": {"secret": "JBSWY3DPEHPK3PXP", "algo": 2},
                 },
             ]
         )

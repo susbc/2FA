@@ -6,14 +6,17 @@ rounded form fields.
 
 from __future__ import annotations
 
+import asyncio
 import uuid
-from typing import Callable, Optional
+from collections.abc import Callable
 
 import flet as ft
 
-from src.core.otp import OTPAccount, OTPType, Algorithm
+from src.core.otp import Algorithm, OTPAccount, OTPType, validate_account
+from src.core.qr import scan_qr_from_bytes
 from src.core.uri_parser import parse_otpauth_uri
 from src.core.vault import Vault
+from src.ui.files import pick_bytes
 from src.ui.flet_compat import (
     button,
     padding_all,
@@ -39,12 +42,18 @@ class AddAccountPage(ft.Column):
         self,
         vault: Vault,
         page: ft.Page,
-        on_done: Optional[Callable] = None,
+        on_done: Callable | None = None,
+        can_continue: Callable[[], bool] | None = None,
     ):
         super().__init__()
         self.vault = vault
         self.app_page = page
         self._on_done = on_done
+        self._can_continue = can_continue
+        self._session_id = vault.session_id
+        self._active = True
+        self._picking = False
+        self._scan_dialog: ft.AlertDialog | None = None
 
         # Form fields
         self._issuer_field = ft.TextField(
@@ -93,7 +102,12 @@ class AddAccountPage(ft.Column):
             width=120,
             keyboard_type=ft.KeyboardType.NUMBER,
         )
+        self._counter_field = ft.TextField(
+            label="Initial counter", value="0", border_radius=12, width=120,
+            keyboard_type=ft.KeyboardType.NUMBER, visible=False,
+        )
         self._type_dropdown = ft.Dropdown(
+            on_select=self._type_changed,
             label="Type",
             value="totp",
             options=[
@@ -128,8 +142,9 @@ class AddAccountPage(ft.Column):
                             self._algorithm_dropdown,
                             self._digits_dropdown,
                             self._period_field,
+                            self._counter_field,
                         ],
-                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                        wrap=True,
                     ),
                     self._type_dropdown,
                 ],
@@ -178,6 +193,7 @@ class AddAccountPage(ft.Column):
                     button(
                         "Scan with Camera",
                         icon=ft.Icons.PHOTO_CAMERA,
+                        visible=self._camera_available(),
                         on_click=self._scan_camera,
                         style=ft.ButtonStyle(
                             shape=ft.RoundedRectangleBorder(radius=12),
@@ -362,72 +378,92 @@ class AddAccountPage(ft.Column):
         self._error_text.value = ""
         self._error_text.visible = False
 
-    def _save_manual(self, e) -> None:
-        self._clear_error()
-        issuer = self._issuer_field.value.strip()
-        name = self._name_field.value.strip()
-        secret = self._secret_field.value.strip().upper().replace(" ", "")
-
-        if not secret:
-            self._show_error("Secret key is required")
-            return
-        if not issuer:
-            issuer = "Unknown"
-        if not name:
-            name = "Account"
-
-        try:
-            import base64
-
-            pad = 8 - len(secret) % 8
-            if pad != 8:
-                secret += "=" * pad
-            base64.b32decode(secret)
-        except Exception:
-            self._show_error("Invalid Base32 secret key")
-            return
-
-        secret = secret.rstrip("=")
-        account = OTPAccount(
-            id=str(uuid.uuid4()),
-            issuer=issuer,
-            name=name,
-            secret=secret,
-            otp_type=OTPType(self._type_dropdown.value),
-            algorithm=Algorithm(self._algorithm_dropdown.value),
-            digits=int(self._digits_dropdown.value),
-            period=int(self._period_field.value or "30"),
-            is_github="github" in issuer.lower(),
+    def _current(self) -> bool:
+        return (
+            self._active and self.vault.is_unlocked and self._session_id == self.vault.session_id
+            and (self._can_continue is None or self._can_continue())
         )
 
+    def will_unmount(self):
+        self._active = False
+        self._secret_field.value = self._uri_field.value = ""
+        self._close_scan_dialog()
+
+    def _type_changed(self, e):
+        is_hotp = self._type_dropdown.value == OTPType.HOTP.value
+        self._period_field.visible = not is_hotp
+        self._counter_field.visible = is_hotp
+        self.update()
+
+    def _save(self, account: OTPAccount) -> None:
+        if not self._current():
+            return
         try:
+            validate_account(account)
             self.vault.add_account(account)
-            if self._on_done:
-                self._on_done()
-        except Exception as ex:
-            self._show_error(f"Failed to save: {ex}")
+        except ValueError as ex:
+            self._show_error(str(ex))
+            return
+        except Exception:
+            self._show_error("Could not save this account")
+            return
+        self._secret_field.value = self._uri_field.value = ""
+        if self._on_done:
+            self._on_done()
+
+    def _save_manual(self, e) -> None:
+        if not self._current():
+            return
+        self._clear_error()
+        issuer = self._issuer_field.value.strip() or "Unknown"
+        try:
+            kind = OTPType(self._type_dropdown.value)
+            account = OTPAccount(
+                id=str(uuid.uuid4()),
+                issuer=issuer,
+                name=self._name_field.value.strip() or "Account",
+                secret=self._secret_field.value,
+                otp_type=kind,
+                algorithm=Algorithm(self._algorithm_dropdown.value),
+                digits=int(self._digits_dropdown.value),
+                period=int(self._period_field.value) if kind == OTPType.TOTP else 30,
+                counter=int(self._counter_field.value) if kind == OTPType.HOTP else 0,
+                is_github=issuer.lower() in ("github", "github.com"),
+            )
+        except (TypeError, ValueError):
+            self._show_error("Check the algorithm, digits, period or counter")
+            return
+        self._save(account)
 
     def _import_uri(self, e) -> None:
-        self._clear_error()
-        uri = self._uri_field.value.strip()
-        if not uri:
-            self._show_error("Please paste an otpauth:// URI")
+        self._save_uri(self._uri_field.value.strip())
+
+    def _save_uri(self, uri: str) -> None:
+        if not self._current():
             return
+        self._clear_error()
         if not uri.startswith("otpauth://"):
-            self._show_error("URI must start with otpauth://")
+            self._show_error("Expected an otpauth:// URI")
             return
         try:
             account = parse_otpauth_uri(uri)
-            self.vault.add_account(account)
-            if self._on_done:
-                self._on_done()
-        except ValueError as ex:
-            self._show_error(f"Invalid URI: {ex}")
-        except Exception as ex:
-            self._show_error(f"Failed to import: {ex}")
+        except ValueError:
+            self._show_error("Invalid URI. Check the secret and OTP parameters.")
+            return
+        self._save(account)
+
+    def _camera_available(self) -> bool:
+        # Importing the Python extension alone does not register its native control.
+        return (
+            _HAS_CAMERA_SCANNER
+            and getattr(self.app_page, "platform", None) in (ft.PagePlatform.ANDROID, ft.PagePlatform.IOS)
+            and not self.app_page.web
+        )
 
     def _scan_camera(self, e) -> None:
-        if not _HAS_CAMERA_SCANNER:
+        if not self._current() or self._scan_dialog:
+            return
+        if not self._camera_available():
             show_snack_bar(
                 self.app_page,
                 ft.SnackBar(
@@ -444,102 +480,53 @@ class AddAccountPage(ft.Column):
             on_detect=self._on_qr_detected,
             expand=True,
         )
-        self._scan_dialog = ft.AlertDialog(
+
+        def close(e):
+            if self._scan_dialog is dialog:
+                self._close_scan_dialog()
+
+        dialog = ft.AlertDialog(
+            on_dismiss=close,
             title=ft.Text("Scan QR code", weight=ft.FontWeight.W_700),
             content=ft.Container(width=300, height=300, content=scanner),
             shape=ft.RoundedRectangleBorder(radius=16),
             actions=[
                 ft.TextButton(
                     "Cancel",
-                    on_click=lambda _: self._close_scan_dialog(),
+                    on_click=close,
                 ),
             ],
         )
-        self.app_page.overlay.append(self._scan_dialog)
-        self._scan_dialog.open = True
-        self.app_page.update()
+        self._scan_dialog = dialog
+        self.app_page.show_dialog(dialog)
 
     def _close_scan_dialog(self) -> None:
-        dialog = getattr(self, "_scan_dialog", None)
-        if dialog is not None:
+        dialog, self._scan_dialog = self._scan_dialog, None
+        if dialog is not None and dialog.open:
             dialog.open = False
-            self._scan_dialog = None
             self.app_page.update()
 
     def _on_qr_detected(self, e) -> None:
-        uri = (getattr(e, "data", None) or "").strip()
-        self._close_scan_dialog()
-        if not uri.startswith("otpauth://"):
-            self._show_error("Scanned code is not an otpauth:// URI")
-            return
-        try:
-            account = parse_otpauth_uri(uri)
-            self.vault.add_account(account)
-            if self._on_done:
-                self._on_done()
-        except ValueError as ex:
-            self._show_error(f"Invalid QR: {ex}")
-        except Exception as ex:
-            self._show_error(f"Failed to add account: {ex}")
-
-    def _pick_image(self, e) -> None:
-        """Open file picker to select a QR code image.
-
-        Handles both regular file paths and Android content URIs by
-        falling back to byte-level decoding when ``Image.open(path)``
-        fails.
-        """
-
-        async def _on_result(result: ft.FilePickerResultEvent):
-            if not result.files:
+        if self._scan_dialog and self._scan_dialog.open and self._current():
+            if getattr(e, "control", None) not in (None, self._scan_dialog.content.content):
                 return
-            picked = result.files[0]
-            path_str = getattr(picked, "path", None) or ""
-            try:
-                from src.core.qr import scan_qr_from_bytes, scan_qr_from_image
+            self._close_scan_dialog()
+            self._save_uri((getattr(e, "data", None) or "").strip())
 
-                # Try path-based decode first (desktop / cached Android)
-                if path_str:
-                    from pathlib import Path
-
-                    image_path = Path(path_str)
-                    if image_path.is_file():
-                        uri = scan_qr_from_image(image_path)
-                        if uri and uri.startswith("otpauth://"):
-                            account = parse_otpauth_uri(uri)
-                            self.vault.add_account(account)
-                            if self._on_done:
-                                self._on_done()
-                            return
-
-                # Fallback: read raw bytes and decode in-memory
-                # (handles Android content:// URIs or inaccessible paths)
-                if path_str:
-                    with open(path_str, "rb") as f:
-                        raw = f.read()
-                    uri = scan_qr_from_bytes(raw)
-                    if uri and uri.startswith("otpauth://"):
-                        account = parse_otpauth_uri(uri)
-                        self.vault.add_account(account)
-                        if self._on_done:
-                            self._on_done()
-                        return
-                    # File exists but no QR found
-                    self._show_error(
-                        "No valid otpauth QR code found in image"
-                    )
-                    return
-
+    async def _pick_image(self, e) -> None:
+        if not self._current() or self._picking:
+            return
+        self._picking = True
+        try:
+            raw = await pick_bytes("Select QR Code Image")
+            if raw is None or not self._current():
+                return
+            uri = await asyncio.to_thread(scan_qr_from_bytes, raw)
+        except Exception:
+            if self._current():
                 self._show_error("Could not read the selected image")
-            except FileNotFoundError:
-                self._show_error("Selected image was not found on disk")
-            except Exception as ex:
-                self._show_error(f"Failed to scan QR: {ex}")
-
-        file_picker = ft.FilePicker(on_result=_on_result)
-        self.app_page.overlay.append(file_picker)
-        self.app_page.update()
-        file_picker.pick_files(
-            dialog_title="Select QR Code Image",
-            file_type=ft.FilePickerFileType.ANY,
-        )
+            return
+        finally:
+            self._picking = False
+        if self._current():
+            self._save_uri((uri or "").strip())
